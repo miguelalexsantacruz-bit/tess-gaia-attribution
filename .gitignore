@@ -1,0 +1,23 @@
+# Entornos y cache
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Configuracion local del puente hacia Google Drive
+.bridge_config.json
+
+# Datos pesados y artefactos locales
+datos_pesados/
+data/
+*.fits
+*.fits.gz
+*.parquet
+*.h5
+*.hdf5
+*.npz
