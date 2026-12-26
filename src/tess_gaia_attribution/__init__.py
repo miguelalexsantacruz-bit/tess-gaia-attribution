@@ -7,6 +7,22 @@ from .config import (
     RUNTIME_PROFILES,
     RuntimeProfile,
 )
+from .partitions import (
+    CVZ_ECL_LAT_MIN_DEG,
+    CVZ_WEDGE_GUARD_DEG,
+    GAIA_DR4_MID_YEAR,
+    GUARD_RADIUS_ARCSEC,
+    POLAR_CAP_GUARD_LAT_DEG,
+    VALID_PARTITION_ROLES,
+    VALID_PARTITIONS,
+    PartitionManifest,
+    PartitionRecord,
+    assign_cvz_wedge,
+    assign_sky_partition,
+    icrs_to_ecliptic_lon_lat_deg,
+    icrs_to_galactic_lat_deg,
+    validate_partition_disjointness,
+)
 from .types import (
     CandidateStar,
     DepthPrior,
@@ -32,6 +48,8 @@ from .types import (
 
 __all__ = [
     "C1Constants",
+    "CVZ_ECL_LAT_MIN_DEG",
+    "CVZ_WEDGE_GUARD_DEG",
     "CandidateStar",
     "DepthPrior",
     "DifferentialImage",
@@ -39,6 +57,8 @@ __all__ = [
     "EphemerisMixture",
     "EphemerisMode",
     "FusionResult",
+    "GAIA_DR4_MID_YEAR",
+    "GUARD_RADIUS_ARCSEC",
     "GaiaEpochSeries",
     "GaiaNeighbor",
     "Level0Calibration",
@@ -47,6 +67,9 @@ __all__ = [
     "Level1NoiseParams",
     "Level1PowerResult",
     "OpenWorldResult",
+    "POLAR_CAP_GUARD_LAT_DEG",
+    "PartitionManifest",
+    "PartitionRecord",
     "R1Residual",
     "RUNTIME_PROFILES",
     "RuntimeProfile",
@@ -56,5 +79,12 @@ __all__ = [
     "ScaleDiagnostics",
     "ScanMaskResult",
     "StarFluxBounds",
+    "VALID_PARTITIONS",
+    "VALID_PARTITION_ROLES",
+    "assign_cvz_wedge",
+    "assign_sky_partition",
+    "icrs_to_ecliptic_lon_lat_deg",
+    "icrs_to_galactic_lat_deg",
+    "validate_partition_disjointness",
 ]
 __version__ = "0.2.0"

@@ -114,7 +114,7 @@ def build_tree(root: Path) -> list[str]:
 
 def collect_source_files(root: Path) -> list[Path]:
     ordered: list[Path] = []
-    for fixed in ["pyproject.toml", "AGENTS.md", "tools/export_snapshot.py"]:
+    for fixed in ["pyproject.toml", "AGENTS.md", "tools/export_snapshot.py", "tools/verify_partition.py"]:
         path = root / fixed
         if path.exists():
             ordered.append(path)

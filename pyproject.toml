@@ -19,6 +19,7 @@ dev = [
 ]
 astro = [
     "astropy>=6.0",
+    "tess-point>=0.8",
 ]
 
 [tool.setuptools.packages.find]
