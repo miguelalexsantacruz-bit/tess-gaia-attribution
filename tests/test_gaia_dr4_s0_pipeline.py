@@ -960,3 +960,375 @@ def test_synthetic_b1_to_b2_hard_gate_deterministic_ephemeris_and_s0_end_to_end(
     assert saved_summary["by_component_role"]["brighter"]["n_pairs_evaluated"] == 2
     assert saved_summary["by_component_role"]["fainter"]["n_pairs_evaluated"] == 2
     assert isinstance(saved_summary["scope_restricted_to_multisector_or_wide"], bool)
+
+
+# ---------------------------------------------------------------------------
+# 6. Pruebas SINTETICAS de memoria, round-robin por estrato y streaming B1(b)
+# ---------------------------------------------------------------------------
+
+
+def test_synthetic_scan_law_legacy_float64_npz_loads_as_float32_preserving_polar_accuracy(
+    tmp_path: Path,
+) -> None:
+    """Verifica carga float64 -> float32 en .npz legado con error < 1e-3 deg a dec = +82 deg."""
+    orb = _build_synthetic_polar_scan_orbit()
+    idx_orig: ScanLawIndex = orb["index"]
+
+    legacy_npz = tmp_path / "legacy_float64_scan_law.npz"
+    np.savez_compressed(
+        legacy_npz,
+        bjd_fov1=idx_orig.bjd_fov1.astype(np.float64),
+        ra_fov1_deg=idx_orig.ra_fov1_deg.astype(np.float64),
+        dec_fov1_deg=idx_orig.dec_fov1_deg.astype(np.float64),
+        scan_angle_fov1_deg=idx_orig.scan_angle_fov1_deg.astype(np.float64),
+        bjd_fov2=idx_orig.bjd_fov2.astype(np.float64),
+        ra_fov2_deg=idx_orig.ra_fov2_deg.astype(np.float64),
+        dec_fov2_deg=idx_orig.dec_fov2_deg.astype(np.float64),
+        scan_angle_fov2_deg=idx_orig.scan_angle_fov2_deg.astype(np.float64),
+    )
+
+    loaded = ScanLawIndex.load_cache(legacy_npz)
+    assert loaded.bjd_fov1.dtype == np.float64
+    assert loaded.bjd_fov2.dtype == np.float64
+    for col_arr in (
+        loaded.ra_fov1_deg,
+        loaded.dec_fov1_deg,
+        loaded.scan_angle_fov1_deg,
+        loaded.ra_fov2_deg,
+        loaded.dec_fov2_deg,
+        loaded.scan_angle_fov2_deg,
+    ):
+        assert col_arr.dtype == np.float32
+
+    t_polar = float(orb["t_start_d"]) + 35.0 / 86_400.0
+    ph_polar = orb["omega_rad_s"] * 35.0
+    u_fov = np.cos(ph_polar) * orb["u_apex"] + np.sin(ph_polar) * orb["v_apex"]
+    v_fov = -np.sin(ph_polar) * orb["u_apex"] + np.cos(ph_polar) * orb["v_apex"]
+    eta_ac = np.deg2rad(0.40)
+    xi_al = np.deg2rad(0.25)
+    u_star = (
+        np.cos(eta_ac) * (np.cos(xi_al) * u_fov + np.sin(xi_al) * v_fov)
+        + np.sin(eta_ac) * orb["z_pole"]
+    )
+    u_star = u_star / float(np.linalg.norm(u_star))
+    ra_s = float(np.mod(np.rad2deg(np.arctan2(u_star[1], u_star[0])), 360.0))
+    dec_s = float(np.rad2deg(np.arcsin(np.clip(u_star[2], -1.0, 1.0))))
+    assert dec_s > 81.5
+
+    v_true = np.cross(orb["z_pole"], u_star)
+    v_true = v_true / float(np.linalg.norm(v_true))
+    ra_r, dec_r = np.deg2rad(ra_s), np.deg2rad(dec_s)
+    e_s = np.array([-np.sin(ra_r), np.cos(ra_r), 0.0], dtype=np.float64)
+    n_s = np.array(
+        [-np.sin(dec_r) * np.cos(ra_r), -np.sin(dec_r) * np.sin(ra_r), np.cos(dec_r)],
+        dtype=np.float64,
+    )
+    psi_true_deg = float(np.rad2deg(np.arctan2(float(np.dot(v_true, e_s)), float(np.dot(v_true, n_s)))))
+
+    rec_tp = reconstruct_scan_angle_rad(
+        g_obs_time_tcb_d=np.array([t_polar], dtype=np.float64),
+        ra_star_deg=ra_s,
+        dec_star_deg=dec_s,
+        scan_law_index=loaded,
+        apply_parallel_transport=True,
+    )
+    rec_no = reconstruct_scan_angle_rad(
+        g_obs_time_tcb_d=np.array([t_polar], dtype=np.float64),
+        ra_star_deg=ra_s,
+        dec_star_deg=dec_s,
+        scan_law_index=loaded,
+        apply_parallel_transport=False,
+    )
+    err_tp = abs(float(wrap_180_deg(np.rad2deg(rec_tp.psi_rad[0]) - psi_true_deg)))
+    err_no = abs(float(wrap_180_deg(np.rad2deg(rec_no.psi_rad[0]) - psi_true_deg)))
+    assert err_no > 1.5
+    assert err_tp < 1.0e-3
+
+
+def test_synthetic_b1a_round_robin_strata_and_row_group_quota_cutoff(
+    tmp_path: Path,
+) -> None:
+    """Verifica round-robin entre regiones high_dec/low_dec, corte por cuota y captura de row-group tail."""
+    manifest = _build_canonical_policy_a_manifest()
+    manifest_path = tmp_path / "partition_manifest_v1.json"
+    manifest_path.write_text(json.dumps(manifest.to_dict(include_sha256=True)), encoding="utf-8")
+
+    # Dos regiones SINTETICAS en S_cal: region=001 (|dec|>60) y region=002 (|dec|<=60)
+    ra_hi, dec_hi = _synthetic_ecliptic_to_icrs_deg(60.0, 78.0)
+    ra_lo, dec_lo = _synthetic_ecliptic_to_icrs_deg(30.0, 0.0)
+    assert abs(dec_hi) > 60.0
+    assert abs(dec_lo) <= 60.0
+
+    omega = np.deg2rad(60.0 / 3600.0)
+    blocks = [
+        (3100.0, ra_hi, dec_hi, 0.35),
+        (3120.0, ra_hi, dec_hi, 1.15),
+        (3140.0, ra_lo, dec_lo, 0.45),
+        (3160.0, ra_lo, dec_lo, 1.25),
+    ]
+    b1_l, r1_l, d1_l, s1_l, ob_l = [], [], [], [], []
+    ob_base = np.int64(700_000_000_000_000)
+    for t_c, ra_c, dec_c, psi_c in blocks:
+        ra_r, dec_r = np.deg2rad(ra_c), np.deg2rad(dec_c)
+        u_c = np.array([np.cos(dec_r) * np.cos(ra_r), np.cos(dec_r) * np.sin(ra_r), np.sin(dec_r)])
+        e_c = np.array([-np.sin(ra_r), np.cos(ra_r), 0.0])
+        n_c = np.array([-np.sin(dec_r) * np.cos(ra_r), -np.sin(dec_r) * np.sin(ra_r), np.cos(dec_r)])
+        v_c = np.sin(psi_c) * e_c + np.cos(psi_c) * n_c
+        dt_s = np.array([-20.0, -10.0, 0.0, 10.0, 20.0], dtype=np.float64)
+        ph = omega * dt_s
+        u_b = np.cos(ph)[:, None] * u_c[None, :] + np.sin(ph)[:, None] * v_c[None, :]
+        v_b = -np.sin(ph)[:, None] * u_c[None, :] + np.cos(ph)[:, None] * v_c[None, :]
+        ra_b = np.mod(np.arctan2(u_b[:, 1], u_b[:, 0]), 2.0 * np.pi)
+        dec_b = np.arcsin(np.clip(u_b[:, 2], -1.0, 1.0))
+        eb = np.column_stack((-np.sin(ra_b), np.cos(ra_b), np.zeros_like(ra_b)))
+        nb = np.column_stack((-np.sin(dec_b) * np.cos(ra_b), -np.sin(dec_b) * np.sin(ra_b), np.cos(dec_b)))
+        b1_l.append(t_c + dt_s / 86_400.0)
+        r1_l.append(np.rad2deg(ra_b))
+        d1_l.append(np.rad2deg(dec_b))
+        s1_l.append(np.rad2deg(np.arctan2(np.sum(v_b * eb, axis=-1), np.sum(v_b * nb, axis=-1))))
+        ob_l.append(ob_base + np.round((t_c - 3000.0) * 86_400.0e9 + dt_s * 1.0e9).astype(np.int64))
+
+    b1_a = np.concatenate(b1_l)
+    r1_a = np.concatenate(r1_l)
+    d1_a = np.concatenate(d1_l)
+    s1_a = np.concatenate(s1_l)
+    ob_a = np.concatenate(ob_l)
+    sl_idx = ScanLawIndex(
+        bjd_fov1=b1_a,
+        ra_fov1_deg=r1_a,
+        dec_fov1_deg=d1_a,
+        scan_angle_fov1_deg=s1_a,
+        bjd_fov2=b1_a + 1.0e-4,
+        ra_fov2_deg=np.mod(r1_a + 180.0, 360.0),
+        dec_fov2_deg=-d1_a,
+        scan_angle_fov2_deg=180.0 - s1_a,
+    )
+
+    tables: dict[str, SyntheticVOParquetTable] = {
+        f"{COMMANDED_SCAN_LAW_PREFIX}CommandedScanLaw_synth_rr.parquet": SyntheticVOParquetTable(
+            {
+                "obmt_time": ob_a,
+                "bjd_fov1": b1_a,
+                "bjd_fov2": b1_a + 1.0e-4,
+                "ra_fov1": r1_a,
+                "dec_fov1": d1_a,
+                "scan_angle_fov1": s1_a,
+                "ra_fov2": np.mod(r1_a + 180.0, 360.0),
+                "dec_fov2": -d1_a,
+                "scan_angle_fov2": 180.0 - s1_a,
+            }
+        )
+    }
+
+    def _add_region_shards(reg_code: str, base_sid: int, ra0: float, dec0: float, t_pair: tuple[float, float]) -> None:
+        for sh_i in range(1, 4):
+            sids = np.arange(base_sid + sh_i * 100, base_sid + sh_i * 100 + 8, dtype=np.int64)
+            ras = np.full(8, ra0) + np.linspace(-0.01, 0.01, 8)
+            decs = np.full(8, dec0) + np.linspace(-0.005, 0.005, 8)
+
+            # Colocar transito 1 en rg=0 (filas 0..7) y transito 2 en rg=1 (filas 8..15)
+            g_sids, g_tids, g_ras, g_decs, g_tcb, g_bary, g_psa = [], [], [], [], [], [], []
+            e_sids, e_tids, e_t, e_err, e_nobs, e_acq, e_proc, e_ccd = [], [], [], [], [], [], [], []
+            for tr_k, t_ep in enumerate(t_pair, start=1):
+                for s_v, r_v, d_v in zip(sids.tolist(), ras.tolist(), decs.tolist()):
+                    rec_gt = reconstruct_scan_angle_rad(
+                        np.array([t_ep]), r_v, d_v, sl_idx, apply_parallel_transport=True
+                    )
+                    bary_ns = 120.0e9
+                    g_sids.append(s_v)
+                    g_tids.append(tr_k)
+                    g_ras.append(r_v)
+                    g_decs.append(d_v)
+                    g_tcb.append(t_ep * 86_400.0e9 - bary_ns)
+                    g_bary.append(bary_ns)
+                    g_psa.append(float(rec_gt.psi_rad[0]))
+
+                    e_sids.append(s_v)
+                    e_tids.append(tr_k)
+                    e_t.append(t_ep)
+                    e_err.append(10.0)
+                    e_nobs.append(9)
+                    e_acq.append(0)
+                    e_proc.append(564)
+                    e_ccd.append(0)
+
+            suffix = f"region={reg_code}/sector_{sh_i:03d}.parquet"
+            tables[f"{GOLDEN_EPOCH_ASTROMETRY_PREFIX}{suffix}"] = SyntheticVOParquetTable(
+                {
+                    "source_id": np.asarray(g_sids, dtype=np.int64),
+                    "transit_id": np.asarray(g_tids, dtype=np.int64),
+                    "ra0": np.asarray(g_ras, dtype=np.float64),
+                    "dec0": np.asarray(g_decs, dtype=np.float64),
+                    "obs_time_tcb": np.asarray(g_tcb, dtype=np.float64),
+                    "obs_time_bary_corr": np.asarray(g_bary, dtype=np.float64),
+                    "scan_pos_angle": np.asarray(g_psa, dtype=np.float64),
+                },
+                row_group_size=8,
+            )
+            tables[f"{EPOCH_PHOTOMETRY_PREFIX}{suffix}"] = SyntheticVOParquetTable(
+                {
+                    "source_id": np.asarray(e_sids, dtype=np.int64),
+                    "transit_id": np.asarray(e_tids, dtype=np.int64),
+                    "g_obs_time": np.asarray(e_t, dtype=np.float64),
+                    "g_flux_error": np.asarray(e_err, dtype=np.float64),
+                    "g_n_obs": np.asarray(e_nobs, dtype=np.int32),
+                    "transit_acq_flags": np.asarray(e_acq, dtype=np.int32),
+                    "transit_proc_flags": np.asarray(e_proc, dtype=np.int32),
+                    "phot_ccd_proc_flags": np.asarray(e_ccd, dtype=np.int32),
+                },
+                row_group_size=8,
+            )
+            tables[f"{GAIA_SOURCE_PREFIX}{suffix}"] = SyntheticVOParquetTable(
+                {
+                    "source_id": sids,
+                    "ra": ras,
+                    "dec": decs,
+                    "phot_g_mean_mag": np.full(8, 13.0),
+                    "phot_g_mean_flux": np.full(8, 1.0e5),
+                    "phot_g_n_obs": np.full(8, 18, dtype=np.int32),
+                    "unreliable_g_photometry": np.zeros(8, dtype=bool),
+                }
+            )
+            tables[f"{ALL_SOURCE_PHOTOMETRY_PREFIX}{suffix}"] = SyntheticVOParquetTable(
+                {
+                    "source_id": sids,
+                    "phot_g_n_obs": np.full(8, 18, dtype=np.int32),
+                    "phot_g_n_cal": np.full(8, 18, dtype=np.int32),
+                    "phot_g_n_uncal": np.zeros(8, dtype=np.int32),
+                    "phot_g_n_outlier": np.zeros(8, dtype=np.int32),
+                    "phot_g_proc_flags": np.zeros(8, dtype=np.int64),
+                    "unreliable_g": np.zeros(8, dtype=bool),
+                }
+            )
+            tables[f"{ALL_SOURCE_FLAGS_PREFIX}{suffix}"] = SyntheticVOParquetTable(
+                {
+                    "source_id": sids,
+                    "phot_variable_flag": ["CONSTANT"] * 8,
+                    "phot_variable_best_class": [""] * 8,
+                }
+            )
+
+    _add_region_shards("001", 810_000, ra_hi, dec_hi, (3100.00005, 3120.00005))
+    _add_region_shards("002", 820_000, ra_lo, dec_lo, (3140.00005, 3160.00005))
+
+    golden_keys_iterated: list[str] = []
+    with GaiaDR4VOParquetClient(
+        synthetic_tables=tables,
+        cache_dir=tmp_path / "cache_rr",
+    ) as client:
+        orig_iter_rg = client.iter_row_groups
+
+        def _spy_iter_rg(key: str, *args: Any, **kwargs: Any) -> Any:
+            if key.startswith(GOLDEN_EPOCH_ASTROMETRY_PREFIX):
+                golden_keys_iterated.append(key)
+            return orig_iter_rg(key, *args, **kwargs)
+
+        client.iter_row_groups = _spy_iter_rg  # type: ignore[method-assign]
+
+        rep = run_scal_b1_validation(
+            manifest_path=manifest_path,
+            output_json_path=tmp_path / "scal_b1_rr.json",
+            client=client,
+            min_b1a_sources=8,
+            min_b1b_sources=6,
+            use_tess_point=False,
+            is_synthetic=True,
+            verbose=False,
+        )
+
+    assert rep["b1a_passed"] is True
+    assert rep["b1b_audit_complete"] is True
+    assert rep["b1a_metrics"]["n_joined_sources"] == 8
+    # 8 fuentes x 2 transitos (el 2do transito estaba en rg=1) = 16 transitos unidos
+    assert rep["b1a_metrics"]["n_joined_transits"] == 16
+    assert rep["b1a_metrics"]["residuals_with_parallel_transport_abs_dec_gt_60"]["n_transits"] == 8
+
+    unique_golden_shards = set(golden_keys_iterated)
+    assert unique_golden_shards == {
+        f"{GOLDEN_EPOCH_ASTROMETRY_PREFIX}region=001/sector_001.parquet",
+        f"{GOLDEN_EPOCH_ASTROMETRY_PREFIX}region=002/sector_001.parquet",
+    }
+
+
+def test_synthetic_b1b_streaming_accumulator_matches_direct_reference() -> None:
+    """Verifica equivalencia exacta bit a bit (0..31) y contable entre streaming y calculo directo."""
+    from tess_gaia_attribution.diagnostics.s0_runner import (
+        B1bStreamingAccumulator,
+        _audit_bitmask_column,
+        _compute_accounting_direct,
+    )
+
+    asp_all: dict[int, tuple[int, int, int, int, int, bool]] = {
+        101: (18, 17, 1, 0, 0, False),
+        102: (9, 8, 0, 1, 0, False),
+        201: (27, 25, 2, 0, 0, False),
+        202: (16, 16, 0, 0, 0, False),
+    }
+    asf_all: dict[int, tuple[str, str]] = {
+        101: ("CONSTANT", ""),
+        102: ("VARIABLE", "ECL"),
+        201: ("VARIABLE", "RR"),
+        202: ("NOT_AVAILABLE", ""),
+    }
+
+    # Shard 1 incluye ademas fuente 999 ausente en asp/asf para verificar inner-join estricto
+    shard_1 = [
+        {
+            "source_id": np.array([101, 101, 102, 102, 999], dtype=np.int64),
+            "g_obs_time": np.array([1800.0, 1810.0, 1820.0, np.nan, 1830.0], dtype=np.float64),
+            "g_flux_error": np.array([10.0, 11.0, 12.0, 10.0, 10.0], dtype=np.float64),
+            "g_n_obs": np.array([9, 9, 9, 0, 9], dtype=np.int64),
+            "transit_acq_flags": np.array([0, 1 << 2, 1 << 3, 1 << 3, 1 << 1], dtype=np.int64),
+            "transit_proc_flags": np.array([564, 8240, (1 << 13) | 564, 1 << 15, 0], dtype=np.int64),
+            "phot_ccd_proc_flags": np.array([0, 1 << 5, 1 << 7, 1 << 15, 0], dtype=np.int64),
+        }
+    ]
+    shard_2 = [
+        {
+            "source_id": np.array([201, 201, 201, 202, 202], dtype=np.int64),
+            "g_obs_time": np.array([1900.0, 1910.0, 1920.0, 1930.0, 1940.0], dtype=np.float64),
+            "g_flux_error": np.array([8.0, 0.0, 9.0, 15.0, 14.0], dtype=np.float64),
+            "g_n_obs": np.array([9, 9, 9, 8, 8], dtype=np.int64),
+            "transit_acq_flags": np.array([0, 1 << 4, 0, 1 << 2, 0], dtype=np.int64),
+            "transit_proc_flags": np.array([564, 1 << 15, 1 << 13, 8240, 564], dtype=np.int64),
+            "phot_ccd_proc_flags": np.array([1 << 5, 1 << 15, 0, 0, 1 << 5], dtype=np.int64),
+        }
+    ]
+
+    acc = B1bStreamingAccumulator()
+    seen_1 = acc.ingest_shard_epochs_and_finalize_sources(
+        shard_1, {101: asp_all[101], 102: asp_all[102]}, {101: asf_all[101], 102: asf_all[102]}
+    )
+    seen_2 = acc.ingest_shard_epochs_and_finalize_sources(
+        shard_2, {201: asp_all[201], 202: asp_all[202]}, {201: asf_all[201], 202: asf_all[202]}
+    )
+    assert seen_1 == {101, 102}
+    assert seen_2 == {201, 202}
+    assert acc.n_sources_audited == 4
+
+    # Calculo directo de referencia sobre los mismos transitos unidos
+    all_chunks = shard_1 + shard_2
+    s_all = np.concatenate([c["source_id"] for c in all_chunks])
+    keep = np.isin(s_all, np.array([101, 102, 201, 202], dtype=np.int64))
+    s_j = s_all[keep]
+    t_j = np.concatenate([c["g_obs_time"] for c in all_chunks])[keep]
+    sig_j = np.concatenate([c["g_flux_error"] for c in all_chunks])[keep]
+    nobs_j = np.concatenate([c["g_n_obs"] for c in all_chunks])[keep]
+    acq_j = np.concatenate([c["transit_acq_flags"] for c in all_chunks])[keep]
+    proc_j = np.concatenate([c["transit_proc_flags"] for c in all_chunks])[keep]
+    ccd_j = np.concatenate([c["phot_ccd_proc_flags"] for c in all_chunks])[keep]
+
+    hard_j = (nobs_j <= 0) | (~np.isfinite(t_j)) | (~np.isfinite(sig_j)) | (sig_j <= 0.0)
+    is_var_j = np.array(
+        [("VAR" in asf_all[int(s)][0].upper() and "NOT" not in asf_all[int(s)][0].upper()) for s in s_j],
+        dtype=bool,
+    )
+    is_const_j = ~is_var_j
+    is_ecl_j = np.array(["ECL" in asf_all[int(s)][1].upper() for s in s_j], dtype=bool)
+
+    assert acc.proc_acc.finalize() == _audit_bitmask_column(proc_j, hard_j, is_const_j, is_var_j, is_ecl_j)
+    assert acc.acq_acc.finalize() == _audit_bitmask_column(acq_j, hard_j, is_const_j, is_var_j, is_ecl_j)
+    assert acc.ccd_acc.finalize() == _audit_bitmask_column(ccd_j, hard_j, is_const_j, is_var_j, is_ecl_j)
+    assert acc.accounting_summary() == _compute_accounting_direct(
+        s_j, nobs_j, hard_j, asp_all, [101, 102, 201, 202]
+    )

@@ -31,7 +31,6 @@ EXCLUDED_DIRS = {
     ".mypy_cache",
     ".ruff_cache",
     "datos_pesados",
-    "data",
     "dist",
     "build",
 }
@@ -94,7 +93,7 @@ def build_tree(root: Path) -> list[str]:
             [
                 e
                 for e in current.iterdir()
-                if e.name not in EXCLUDED_DIRS and not e.name.endswith(".egg-info")
+                if e.name not in EXCLUDED_DIRS and not (current == root and e.name == "data") and not e.name.endswith(".egg-info")
             ],
             key=lambda p: (not p.is_dir(), p.name.lower()),
         )

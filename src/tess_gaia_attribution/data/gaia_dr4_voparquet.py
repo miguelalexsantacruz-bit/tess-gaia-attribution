@@ -13,7 +13,7 @@ REGLAS ESTRICTAS (Decisiones 002, 004, 005 y 006 / AGENTS.md):
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import io
@@ -667,6 +667,7 @@ class SyntheticVOParquetTable:
         *,
         xml_metadata: bytes | None = None,
         extra_metadata: Mapping[bytes, bytes] | None = None,
+        row_group_size: int | None = None,
     ) -> None:
         self._cols: dict[str, _SyntheticColumnView] = {
             str(k): _SyntheticColumnView(v) for k, v in columns_data.items()
@@ -677,7 +678,14 @@ class SyntheticVOParquetTable:
                 f"Columnas con longitudes distintas en SyntheticVOParquetTable: {lengths!r}."
             )
         self.num_rows: int = next(iter(lengths), 0)
-        self.num_row_groups: int = 1 if self.num_rows > 0 else 0
+        if row_group_size is not None and int(row_group_size) < 1:
+            raise ValueError("row_group_size debe ser >= 1.")
+        self._rg_size: int = (
+            int(row_group_size) if row_group_size is not None else max(1, self.num_rows)
+        )
+        self.num_row_groups: int = (
+            0 if self.num_rows == 0 else -(-self.num_rows // self._rg_size)
+        )
         self.column_names: list[str] = list(self._cols.keys())
 
         meta: dict[bytes, bytes] = dict(extra_metadata or {})
@@ -710,6 +718,71 @@ class SyntheticVOParquetTable:
             {c: self._cols[c].to_pylist() for c in columns},
             extra_metadata=self.schema_arrow.metadata,
         )
+
+    def read_row_group(
+        self,
+        index: int,
+        columns: Sequence[str] | None = None,
+    ) -> SyntheticVOParquetTable:
+        """Devuelve el row-group SINTETICO `index` (emula `pyarrow.parquet.ParquetFile`)."""
+        idx = int(index)
+        if idx < 0 or idx >= self.num_row_groups:
+            raise IndexError(
+                f"row-group {idx} fuera de rango [0, {self.num_row_groups}) en tabla sintetica."
+            )
+        piece = self.slice(idx * self._rg_size, self._rg_size)
+        return piece if columns is None else piece.select_columns(list(columns))
+
+    @classmethod
+    def concat(cls, tables: Sequence[SyntheticVOParquetTable]) -> SyntheticVOParquetTable:
+        """Concatena tablas SINTETICAS con identicas columnas."""
+        tbl_list = list(tables)
+        if not tbl_list:
+            raise ValueError("concat requiere al menos una tabla sintetica.")
+        names = tbl_list[0].column_names
+        for t in tbl_list[1:]:
+            if t.column_names != names:
+                raise ValueError("Columnas incompatibles al concatenar tablas sinteticas.")
+        return cls(
+            {n: [v for t in tbl_list for v in t[n].to_pylist()] for n in names},
+            extra_metadata=tbl_list[0].schema_arrow.metadata,
+        )
+
+
+def filter_table_by_source_ids(table: Any, target_source_ids: np.ndarray) -> Any:
+    """Filtra una tabla (Arrow o SINTETICA) por `source_id` ANTES de materializar listas.
+
+    En tablas Arrow usa `pyarrow.compute.is_in` sobre la columna escalar `source_id`, de modo
+    que columnas anidadas (`phot_ccd_proc_flags`, `obs_time_tcb`, `scan_pos_angle`) nunca se
+    convierten a objetos Python para filas descartadas.
+    """
+    target_arr = np.asarray(target_source_ids)
+    if target_arr.size == 0:
+        return table.slice(0, 0)
+    if isinstance(table, SyntheticVOParquetTable):
+        sid_arr = table["source_id"].to_numpy(zero_copy_only=False)
+        return table.filter_mask(np.isin(sid_arr, target_arr))
+
+    pa, pc, _ = _require_pyarrow()
+    sid_col = table.column("source_id")
+    value_set = pa.array(target_arr)
+    if value_set.type != sid_col.type:
+        value_set = value_set.cast(sid_col.type)
+    mask = pc.is_in(sid_col, value_set=value_set)
+    return table.filter(mask)
+
+
+def concat_voparquet_tables(tables: Sequence[Any]) -> Any:
+    """Concatena piezas de row-groups (Arrow o SINTETICAS) de un mismo esquema."""
+    tbl_list = list(tables)
+    if not tbl_list:
+        raise ValueError("concat_voparquet_tables requiere al menos una tabla.")
+    if isinstance(tbl_list[0], SyntheticVOParquetTable):
+        return SyntheticVOParquetTable.concat(tbl_list)
+    if len(tbl_list) == 1:
+        return tbl_list[0]
+    pa, _, _ = _require_pyarrow()
+    return pa.concat_tables(tbl_list)
 
 
 def extract_voparquet_xml_descriptions(parquet_file: Any) -> dict[str, dict[str, Any]]:
@@ -814,9 +887,14 @@ def read_voparquet_columns(
             raise KeyError(
                 f"Columnas solicitadas ausentes en SyntheticVOParquetTable ({hint!r}): {missing_s!r}."
             )
-        if row_groups is not None and len(list(row_groups)) == 0:
+        if row_groups is None:
+            return source.select_columns(valid_cols)
+        rg_sel = [int(rg) for rg in row_groups]
+        if len(rg_sel) == 0:
             return source.slice(0, 0).select_columns(valid_cols)
-        return source.select_columns(valid_cols)
+        return SyntheticVOParquetTable.concat(
+            [source.read_row_group(rg, valid_cols) for rg in rg_sel]
+        )
 
     _, _, pq = _require_pyarrow()
 
@@ -1528,29 +1606,6 @@ class GaiaDR4VOParquetClient:
                 raise FileNotFoundError(f"Tabla sintetica no encontrada: {clean_k!r}.")
             return self._synthetic_tables[clean_k], None
         _, _, pq = _require_pyarrow()
-        if self._synthetic_tables is not None:
-            norm_pref = prefix.lstrip("/")
-            common_prefixes_s: set[str] = set()
-            objects_s: list[dict[str, Any]] = []
-            for k_syn, tbl_syn in sorted(self._synthetic_tables.items()):
-                if not k_syn.startswith(norm_pref):
-                    continue
-                rem = k_syn[len(norm_pref) :]
-                if delimiter == "/" and "/" in rem:
-                    sub_dir = norm_pref + rem.split("/", 1)[0] + "/"
-                    common_prefixes_s.add(sub_dir)
-                else:
-                    objects_s.append({"key": k_syn, "size": tbl_syn.num_rows})
-            res_s = {
-                "prefix": prefix,
-                "delimiter": delimiter,
-                "common_prefixes": sorted(common_prefixes_s),
-                "objects": objects_s,
-                "keys": [str(o["key"]) for o in objects_s],
-            }
-            self._listing_memo[memo_key] = res_s
-            return res_s
-
         if self.local_root is not None:
             local_path = self.local_root / key.lstrip("/")
             pf = pq.ParquetFile(local_path)
@@ -1590,7 +1645,12 @@ class GaiaDR4VOParquetClient:
         target_source_ids: np.ndarray | None = None,
         optional_columns: Sequence[str] = (),
     ) -> Any:
-        """Lee columnas permitidas de `key`, podando row-groups por `source_id` si aplica."""
+        """Lee columnas permitidas de `key`, podando row-groups por `source_id` si aplica.
+
+        Con `target_source_ids`, lee row-group por row-group, omite row-groups cuyas
+        estadisticas `min`/`max` de `source_id` son disjuntas y filtra cada pieza en Arrow
+        (`pyarrow.compute.is_in`) antes de materializar cualquier columna anidada.
+        """
         req_cols = list(validate_voparquet_access(key, columns))
         opt_cols = (
             list(validate_voparquet_access(key, optional_columns))
@@ -1600,15 +1660,95 @@ class GaiaDR4VOParquetClient:
 
         pf, rf = self.open_parquet_file(key)
         try:
-            avail = set(pf.schema_arrow.names)
-            final_cols = req_cols + [c for c in opt_cols if c in avail and c not in req_cols]
-            rgs = _select_overlapping_row_groups_by_source_id(pf, target_source_ids)
-            return read_voparquet_columns(
-                pf,
-                final_cols,
-                path_hint=key,
-                row_groups=rgs,
+            final_cols = self._final_columns(pf, key, req_cols, opt_cols)
+            if target_source_ids is None:
+                return read_voparquet_columns(pf, final_cols, path_hint=key)
+
+            target_arr = np.asarray(target_source_ids)
+            rgs = _select_overlapping_row_groups_by_source_id(pf, target_arr)
+            pieces: list[Any] = []
+            for rg_idx in rgs:
+                piece = filter_table_by_source_ids(
+                    pf.read_row_group(rg_idx, columns=final_cols),
+                    target_arr,
+                )
+                if piece.num_rows > 0:
+                    pieces.append(piece)
+            if pieces:
+                return concat_voparquet_tables(pieces)
+            return read_voparquet_columns(pf, final_cols, path_hint=key, row_groups=[])
+        finally:
+            if rf is not None:
+                self.total_bytes_downloaded += rf.bytes_downloaded
+                self.total_range_requests += rf.num_range_requests
+                rf.close()
+
+    @staticmethod
+    def _final_columns(
+        pf: Any,
+        key: str,
+        req_cols: Sequence[str],
+        opt_cols: Sequence[str],
+    ) -> list[str]:
+        avail = set(pf.schema_arrow.names)
+        missing = [c for c in req_cols if c not in avail]
+        if missing:
+            raise KeyError(
+                f"Columnas solicitadas ausentes en esquema Parquet ({key!r}): {missing!r}."
             )
+        final_cols = list(req_cols) + [c for c in opt_cols if c in avail and c not in req_cols]
+        validate_voparquet_access(key, final_cols)
+        return final_cols
+
+    def iter_row_groups(
+        self,
+        key: str,
+        columns: Sequence[str],
+        *,
+        optional_columns: Sequence[str] = (),
+        target_source_ids: np.ndarray | None = None,
+        start_row_group: int = 0,
+    ) -> Iterator[tuple[int, int, Any]]:
+        """Itera `(rg_idx, n_row_groups, tabla)` row-group por row-group sobre `key`.
+
+        La guardia dura anti-flujos / anti-`VariEpochFlags` se evalua de forma inmediata
+        (antes de abrir el archivo). Con `target_source_ids` se omiten row-groups disjuntos
+        por estadisticas y cada pieza se filtra por `source_id` antes de devolverla.
+        """
+        req_cols = list(validate_voparquet_access(key, columns))
+        opt_cols = (
+            list(validate_voparquet_access(key, optional_columns))
+            if len(optional_columns) > 0
+            else []
+        )
+        target_arr = None if target_source_ids is None else np.asarray(target_source_ids)
+        return self._iter_row_groups_impl(
+            key, req_cols, opt_cols, target_arr, int(start_row_group)
+        )
+
+    def _iter_row_groups_impl(
+        self,
+        key: str,
+        req_cols: list[str],
+        opt_cols: list[str],
+        target_arr: np.ndarray | None,
+        start_row_group: int,
+    ) -> Iterator[tuple[int, int, Any]]:
+        pf, rf = self.open_parquet_file(key)
+        try:
+            final_cols = self._final_columns(pf, key, req_cols, opt_cols)
+            n_rg = int(pf.num_row_groups)
+            if target_arr is None:
+                rg_list = list(range(n_rg))
+            else:
+                rg_list = _select_overlapping_row_groups_by_source_id(pf, target_arr)
+            for rg_idx in rg_list:
+                if rg_idx < start_row_group:
+                    continue
+                tbl = pf.read_row_group(rg_idx, columns=final_cols)
+                if target_arr is not None:
+                    tbl = filter_table_by_source_ids(tbl, target_arr)
+                yield rg_idx, n_rg, tbl
         finally:
             if rf is not None:
                 self.total_bytes_downloaded += rf.bytes_downloaded
@@ -1902,8 +2042,11 @@ class ScanLawIndex:
     """Indice liviano de `CommandedScanLaw` ordenado independientemente por `bjd_fov1` y `bjd_fov2`.
 
     Las marcas de tiempo `bjd_fov1` y `bjd_fov2` estan en dias TCB baricentricos desde
-    `JD 2455197.5` (misma escala que `g_obs_time`), NUNCA en `jd_time` de la nave.
-    Los angulos `ra_fov*`, `dec_fov*` y `scan_angle_fov*` se almacenan en `[deg]`.
+    `JD 2455197.5` (misma escala que `g_obs_time`), NUNCA en `jd_time` de la nave, y se
+    conservan en `float64` (tipo nativo `double` en ESA).
+    Los angulos `ra_fov*`, `dec_fov*` y `scan_angle_fov*` se almacenan en `[deg]` con su
+    tipo nativo ESA `float32`; `reconstruct_scan_angle_rad` promueve a `float64` solo los
+    slices indexados antes de interpolar y aplicar transporte paralelo.
     """
 
     bjd_fov1: np.ndarray
@@ -1917,14 +2060,14 @@ class ScanLawIndex:
 
     def __post_init__(self) -> None:
         b1 = np.asarray(self.bjd_fov1, dtype=np.float64)
-        r1 = np.asarray(self.ra_fov1_deg, dtype=np.float64)
-        d1 = np.asarray(self.dec_fov1_deg, dtype=np.float64)
-        s1 = np.asarray(self.scan_angle_fov1_deg, dtype=np.float64)
+        r1 = np.asarray(self.ra_fov1_deg).astype(np.float32, copy=False)
+        d1 = np.asarray(self.dec_fov1_deg).astype(np.float32, copy=False)
+        s1 = np.asarray(self.scan_angle_fov1_deg).astype(np.float32, copy=False)
 
         b2 = np.asarray(self.bjd_fov2, dtype=np.float64)
-        r2 = np.asarray(self.ra_fov2_deg, dtype=np.float64)
-        d2 = np.asarray(self.dec_fov2_deg, dtype=np.float64)
-        s2 = np.asarray(self.scan_angle_fov2_deg, dtype=np.float64)
+        r2 = np.asarray(self.ra_fov2_deg).astype(np.float32, copy=False)
+        d2 = np.asarray(self.dec_fov2_deg).astype(np.float32, copy=False)
+        s2 = np.asarray(self.scan_angle_fov2_deg).astype(np.float32, copy=False)
 
         if b1.ndim != 1 or b1.size < 2:
             raise ValueError("ScanLawIndex.bjd_fov1 debe ser 1D con >= 2 muestras.")
@@ -2057,17 +2200,27 @@ class ScanLawIndex:
         in_path = Path(path)
         suffix = in_path.suffix.lower()
         if suffix == ".npz":
+            # Carga secuencial: cada columna angular se convierte a float32 antes de leer la
+            # siguiente, evitando duplicar en RAM caches legados guardados en float64.
             with np.load(in_path, allow_pickle=False) as data:
-                return cls(
-                    bjd_fov1=data["bjd_fov1"],
-                    ra_fov1_deg=data["ra_fov1_deg"],
-                    dec_fov1_deg=data["dec_fov1_deg"],
-                    scan_angle_fov1_deg=data["scan_angle_fov1_deg"],
-                    bjd_fov2=data["bjd_fov2"],
-                    ra_fov2_deg=data["ra_fov2_deg"],
-                    dec_fov2_deg=data["dec_fov2_deg"],
-                    scan_angle_fov2_deg=data["scan_angle_fov2_deg"],
-                )
+                b1 = np.asarray(data["bjd_fov1"], dtype=np.float64)
+                r1 = data["ra_fov1_deg"].astype(np.float32, copy=False)
+                d1 = data["dec_fov1_deg"].astype(np.float32, copy=False)
+                s1 = data["scan_angle_fov1_deg"].astype(np.float32, copy=False)
+                b2 = np.asarray(data["bjd_fov2"], dtype=np.float64)
+                r2 = data["ra_fov2_deg"].astype(np.float32, copy=False)
+                d2 = data["dec_fov2_deg"].astype(np.float32, copy=False)
+                s2 = data["scan_angle_fov2_deg"].astype(np.float32, copy=False)
+            return cls(
+                bjd_fov1=b1,
+                ra_fov1_deg=r1,
+                dec_fov1_deg=d1,
+                scan_angle_fov1_deg=s1,
+                bjd_fov2=b2,
+                ra_fov2_deg=r2,
+                dec_fov2_deg=d2,
+                scan_angle_fov2_deg=s2,
+            )
         if suffix == ".parquet":
             _, _, pq = _require_pyarrow()
             tbl = pq.read_table(
@@ -2084,14 +2237,14 @@ class ScanLawIndex:
                 ],
             )
             return cls(
-                bjd_fov1=tbl["bjd_fov1"].to_numpy(zero_copy_only=False),
-                ra_fov1_deg=tbl["ra_fov1_deg"].to_numpy(zero_copy_only=False),
-                dec_fov1_deg=tbl["dec_fov1_deg"].to_numpy(zero_copy_only=False),
-                scan_angle_fov1_deg=tbl["scan_angle_fov1_deg"].to_numpy(zero_copy_only=False),
-                bjd_fov2=tbl["bjd_fov2"].to_numpy(zero_copy_only=False),
-                ra_fov2_deg=tbl["ra_fov2_deg"].to_numpy(zero_copy_only=False),
-                dec_fov2_deg=tbl["dec_fov2_deg"].to_numpy(zero_copy_only=False),
-                scan_angle_fov2_deg=tbl["scan_angle_fov2_deg"].to_numpy(zero_copy_only=False),
+                bjd_fov1=np.asarray(tbl["bjd_fov1"].to_numpy(zero_copy_only=False), dtype=np.float64),
+                ra_fov1_deg=tbl["ra_fov1_deg"].to_numpy(zero_copy_only=False).astype(np.float32, copy=False),
+                dec_fov1_deg=tbl["dec_fov1_deg"].to_numpy(zero_copy_only=False).astype(np.float32, copy=False),
+                scan_angle_fov1_deg=tbl["scan_angle_fov1_deg"].to_numpy(zero_copy_only=False).astype(np.float32, copy=False),
+                bjd_fov2=np.asarray(tbl["bjd_fov2"].to_numpy(zero_copy_only=False), dtype=np.float64),
+                ra_fov2_deg=tbl["ra_fov2_deg"].to_numpy(zero_copy_only=False).astype(np.float32, copy=False),
+                dec_fov2_deg=tbl["dec_fov2_deg"].to_numpy(zero_copy_only=False).astype(np.float32, copy=False),
+                scan_angle_fov2_deg=tbl["scan_angle_fov2_deg"].to_numpy(zero_copy_only=False).astype(np.float32, copy=False),
             )
         raise ValueError(
             f"Formato de cache no soportado para ScanLawIndex ({in_path.suffix!r}); use '.npz' o '.parquet'."
@@ -2144,15 +2297,21 @@ def _interpolate_single_fov(
     w = np.where(dt_ok > 0.0, (t_sub[step_ok] - bjd_fov[lo_ok]) / np.where(dt_ok > 0.0, dt_ok, 1.0), 0.0)
     w = np.clip(w, 0.0, 1.0)
 
-    u0, e0, n0 = _radec_deg_to_unit_and_tangent(ra_fov_deg[lo_ok], dec_fov_deg[lo_ok])
-    u1, e1, n1 = _radec_deg_to_unit_and_tangent(ra_fov_deg[hi_ok], dec_fov_deg[hi_ok])
+    # Promocion a float64 unicamente de los slices indexados idx0 (lo_ok) / idx1 (hi_ok):
+    # las tablas angulares completas permanecen en su tipo nativo ESA float32.
+    ra0_d = ra_fov_deg[lo_ok].astype(np.float64)
+    dec0_d = dec_fov_deg[lo_ok].astype(np.float64)
+    ra1_d = ra_fov_deg[hi_ok].astype(np.float64)
+    dec1_d = dec_fov_deg[hi_ok].astype(np.float64)
+    u0, e0, n0 = _radec_deg_to_unit_and_tangent(ra0_d, dec0_d)
+    u1, e1, n1 = _radec_deg_to_unit_and_tangent(ra1_d, dec1_d)
 
     u_interp_raw = (1.0 - w)[:, None] * u0 + w[:, None] * u1
     u_interp, u_ok = _normalize_vec3(u_interp_raw)
 
     # Interpolacion circular intrinseca sobre el fibrado tangente de S^2 (libre de singularidad polar)
-    psi0_r = np.deg2rad(scan_angle_fov_deg[lo_ok])
-    psi1_r = np.deg2rad(scan_angle_fov_deg[hi_ok])
+    psi0_r = np.deg2rad(scan_angle_fov_deg[lo_ok].astype(np.float64))
+    psi1_r = np.deg2rad(scan_angle_fov_deg[hi_ok].astype(np.float64))
     v0 = np.sin(psi0_r)[:, None] * e0 + np.cos(psi0_r)[:, None] * n0
     v1 = np.sin(psi1_r)[:, None] * e1 + np.cos(psi1_r)[:, None] * n1
     flip = np.sum(v0 * v1, axis=-1) < 0.0

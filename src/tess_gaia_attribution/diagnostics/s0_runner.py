@@ -6,7 +6,8 @@ REGLAS ESTRICTAS (Decisiones 002, 004, 005 y 006 / AGENTS.md):
    - B1(a): convencion `N -> E` y residuos de `scan_angle_rad` frente a
      `EpochAstrometryGoldenSample` con transporte paralelo esferico.
    - B1(b): auditoria bit a bit `0..31` de `transit_proc_flags`, `transit_acq_flags`
-     y `phot_ccd_proc_flags` frente a `AllSourcePhotometry` y `AllSourceFlags`.
+     y `phot_ccd_proc_flags` frente a `AllSourcePhotometry` y `AllSourceFlags` con
+     acumuladores streaming exactos de memoria constante.
    Nunca congela una regla automaticamente (`rule_status = "pending_human_review"`,
    `gate_b1_passed = False`).
 3. Etapa B2 (`run_sdev_pretest_s0`) exige compuerta dura al inicio (`b1a_passed == True`,
@@ -17,8 +18,9 @@ REGLAS ESTRICTAS (Decisiones 002, 004, 005 y 006 / AGENTS.md):
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict
+import gc
 import hashlib
 import importlib.util
 import json
@@ -41,6 +43,8 @@ from ..data.gaia_dr4_voparquet import (
     ScanLawIndex,
     _require_pyarrow,
     compute_pair_sep_and_pa_rad,
+    concat_voparquet_tables,
+    filter_table_by_source_ids,
     healpix_ang2pix_nest,
     map_dr4_rejected_by_photometry,
     normalize_epoch_photometry_table,
@@ -54,7 +58,6 @@ from ..level1.time_scale import gaia_tcb_to_btjd
 from ..partitions import (
     PartitionManifest,
     PartitionRecord,
-    assign_cvz_wedge,
     assign_sky_partition,
     icrs_to_ecliptic_lon_lat_deg,
     icrs_to_galactic_lat_deg,
@@ -97,11 +100,35 @@ CANONICAL_S0_RHO: float = 0.0
 _GAIA_OBMT_REV_NS: float = 21_600.0e9
 _BTJD_JD_OFFSET: float = 2_457_000.0
 _OBLIQUITY_J2000_RAD: float = float(np.deg2rad(84381.406 / 3600.0))
+_PROC_SELF_STATUS: Path = Path("/proc/self/status")
+_BIT_INDICES_32: np.ndarray = np.arange(32, dtype=np.int64)
+_BIT_MASKS_32_COL: np.ndarray = (np.int64(1) << _BIT_INDICES_32)[:, None]
 
 
 # ---------------------------------------------------------------------------
-# 2. Utilidades de manifiesto, sectores TESS y efemerides canonicas S0
+# 2. Monitoreo de RSS, manifiesto, sectores TESS y efemerides canonicas S0
 # ---------------------------------------------------------------------------
+
+
+def _current_rss_mb() -> float | None:
+    """Lee `VmRSS` [MB] desde `/proc/self/status` en Linux/Colab sin dependencias externas."""
+    if not _PROC_SELF_STATUS.exists():
+        return None
+    text = _PROC_SELF_STATUS.read_text(encoding="utf-8", errors="ignore")
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return float(int(parts[1])) / 1024.0
+    return None
+
+
+def _log_progress(verbose: bool, phase: str, message: str) -> None:
+    if not verbose:
+        return
+    rss_mb = _current_rss_mb()
+    rss_str = f"{rss_mb:.1f} MB" if rss_mb is not None else "n/a"
+    print(f"[{phase} | RSS={rss_str}] {message}", flush=True)
 
 
 def load_and_verify_partition_manifest(
@@ -207,7 +234,7 @@ def build_canonical_s0_ephemeris_pair(
 
 
 class _PartitionSiliconFilter:
-    """Filtro espacial para `S_cal` o `S_dev` combinando Politica A y `tess-point`."""
+    """Filtro espacial para `S_cal` o `S_dev` combinando Politica A vectorizada y `tess-point`."""
 
     def __init__(
         self,
@@ -231,7 +258,9 @@ class _PartitionSiliconFilter:
                 f"Se requiere 'tess-point' para proyectar sectores reales en {partition}. "
                 "Instalalo con: pip install -e \".[astro]\""
             )
-        self.active_tess_point: bool = has_tp if use_tess_point is None else (bool(use_tess_point) and has_tp)
+        self.active_tess_point: bool = (
+            has_tp if use_tess_point is None else (bool(use_tess_point) and has_tp)
+        )
         if use_tess_point is True and not has_tp:
             raise RuntimeError("use_tess_point=True pero 'tess-point' no esta instalado.")
 
@@ -274,12 +303,63 @@ class _PartitionSiliconFilter:
     def sector_mid_btjd(self, sector: int) -> float:
         return float(self._sector_mid_btjd[int(sector)])
 
+    def corridor_mask(
+        self,
+        ra_deg: np.ndarray,
+        dec_deg: np.ndarray,
+        *,
+        padding_deg: float = 0.0,
+    ) -> np.ndarray:
+        """Filtro vectorizado O(N) en NumPy del corredor ecliptico de la particion (Politica A)."""
+        ra_arr = np.asarray(ra_deg, dtype=np.float64)
+        dec_arr = np.asarray(dec_deg, dtype=np.float64)
+        n_pts = ra_arr.size
+        out = np.zeros(n_pts, dtype=bool)
+        if n_pts == 0:
+            return out
+
+        finite = (
+            np.isfinite(ra_arr)
+            & np.isfinite(dec_arr)
+            & (dec_arr >= -90.0)
+            & (dec_arr <= 90.0)
+        )
+        if not np.any(finite):
+            return out
+
+        f_idx = np.flatnonzero(finite)
+        ecl_lon, ecl_lat = icrs_to_ecliptic_lon_lat_deg(ra_arr[f_idx], dec_arr[f_idx])
+        lon = np.mod(ecl_lon, 360.0)
+        lon = np.where(lon >= 360.0, 0.0, lon)
+
+        pad = max(0.0, float(padding_deg))
+        g = max(0.0, float(self.manifest.cvz_wedge_guard_deg) - pad)
+        lat_ok = np.abs(ecl_lat) <= (float(self.manifest.polar_cap_guard_lat_deg) + pad)
+
+        if g == 0.0:
+            if self.partition == "S_cal":
+                lon_ok = lon < 120.0
+            elif self.partition == "S_dev":
+                lon_ok = (lon >= 120.0) & (lon < 240.0)
+            else:
+                lon_ok = lon >= 240.0
+        else:
+            if self.partition == "S_cal":
+                lon_ok = (lon >= g) & (lon <= 120.0 - g)
+            elif self.partition == "S_dev":
+                lon_ok = (lon >= 120.0 + g) & (lon <= 240.0 - g)
+            else:
+                lon_ok = (lon >= 240.0 + g) & (lon <= 360.0 - g)
+
+        out[f_idx[lat_ok & lon_ok]] = True
+        return out
+
     def filter_points(
         self,
         ra_deg: np.ndarray,
         dec_deg: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Devuelve `(in_partition_mask, ref_sector_per_point)` para `(ra_deg, dec_deg)`."""
+        """Devuelve `(in_partition_mask, ref_sector_per_point)` verificando silicio y Politica A."""
         ra_arr = np.asarray(ra_deg, dtype=np.float64)
         dec_arr = np.asarray(dec_deg, dtype=np.float64)
         n_pts = ra_arr.size
@@ -288,27 +368,13 @@ class _PartitionSiliconFilter:
         if n_pts == 0:
             return in_part, ref_sec
 
-        finite = np.isfinite(ra_arr) & np.isfinite(dec_arr) & (dec_arr >= -90.0) & (dec_arr <= 90.0)
-        if not np.any(finite):
+        corr_mask = self.corridor_mask(ra_arr, dec_arr)
+        if not np.any(corr_mask):
             return in_part, ref_sec
 
-        f_idx = np.flatnonzero(finite)
-        ecl_lon, ecl_lat = icrs_to_ecliptic_lon_lat_deg(ra_arr[f_idx], dec_arr[f_idx])
-
-        corridor_keep: list[int] = []
-        for local_i, (lon_v, lat_v) in enumerate(zip(ecl_lon.tolist(), ecl_lat.tolist())):
-            if abs(float(lat_v)) > self.manifest.polar_cap_guard_lat_deg:
-                continue
-            if assign_cvz_wedge(float(lon_v), guard_deg=self.manifest.cvz_wedge_guard_deg) == self.partition:
-                corridor_keep.append(int(f_idx[local_i]))
-
-        if not corridor_keep:
-            return in_part, ref_sec
-
-        cand_idx = np.asarray(corridor_keep, dtype=np.int64)
+        cand_idx = np.flatnonzero(corr_mask)
 
         if not self.active_tess_point:
-            # Respaldo de corredor ecliptico verificado con assign_sky_partition
             default_sec = int(self.sectors[len(self.sectors) // 2])
             for pt_i in cand_idx.tolist():
                 assigned = assign_sky_partition(
@@ -322,7 +388,6 @@ class _PartitionSiliconFilter:
                     ref_sec[pt_i] = default_sec
             return in_part, ref_sec
 
-        # Proyeccion real en silicio con tess-point por bloques
         hit_sectors: dict[int, list[int]] = {}
         chunk = 2048
         local_ids = np.arange(1, cand_idx.size + 1, dtype=np.int64)
@@ -353,7 +418,6 @@ class _PartitionSiliconFilter:
         for g_i, secs_list in hit_sectors.items():
             uniq_secs = sorted(set(secs_list))
             in_part[g_i] = True
-            # Sector TESS medio real donde cae el punto
             ref_sec[g_i] = int(uniq_secs[len(uniq_secs) // 2])
         return in_part, ref_sec
 
@@ -380,17 +444,46 @@ def _ecliptic_to_icrs_deg(
     return np.asarray(ra_deg, dtype=np.float64), np.asarray(dec_deg, dtype=np.float64)
 
 
-def _select_ordered_partition_regions(
+def _probe_region_sample_radec(
+    client: GaiaDR4VOParquetClient,
+    region_prefix: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lee una muestra minima `(ra, dec)` o `(ra0, dec0)` del primer shard de una region."""
+    keys = client.list_parquet_keys(region_prefix)
+    if not keys:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    pf, rf = client.open_parquet_file(keys[0])
+    try:
+        schema_names = set(pf.schema_arrow.names)
+        ra_col = "ra" if "ra" in schema_names else ("ra0" if "ra0" in schema_names else None)
+        dec_col = "dec" if "dec" in schema_names else ("dec0" if "dec0" in schema_names else None)
+        if ra_col is None or dec_col is None or int(pf.num_row_groups) == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+        t0 = pf.read_row_group(0, columns=[ra_col, dec_col]).slice(0, 32)
+        if t0.num_rows == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+        ra_s = _to_f64_clean(t0[ra_col])
+        dec_s = _to_f64_clean(t0[dec_col])
+        fin = np.isfinite(ra_s) & np.isfinite(dec_s)
+        return ra_s[fin], dec_s[fin]
+    finally:
+        if rf is not None:
+            client.total_bytes_downloaded += rf.bytes_downloaded
+            client.total_range_requests += rf.num_range_requests
+            rf.close()
+
+
+def _partition_regions_by_strata(
     client: GaiaDR4VOParquetClient,
     product_prefix: str,
     silicon_filter: _PartitionSiliconFilter,
     *,
     stratify_by: str,
-) -> list[str]:
-    """Selecciona y ordena regiones `region=RRR/` que intersectan la particion objetivo."""
+) -> tuple[list[str], list[str], list[str]]:
+    """Clasifica regiones `region=RRR/` que intersectan la particion en `(estrato_A, estrato_B, otros)`."""
     regions = client.list_product_regions(product_prefix)
-    if len(regions) <= 16:
-        return regions
+    if not regions:
+        return [], [], []
 
     reg_by_id: dict[int, str] = {}
     for r_pref in regions:
@@ -398,109 +491,122 @@ def _select_ordered_partition_regions(
         if tok.isdigit():
             reg_by_id[int(tok)] = r_pref
 
-    if not reg_by_id:
-        return regions
+    # Caso 1: conjunto pequeno/parcial de regiones (p. ej. espejo local o pruebas sinteticas)
+    is_full_healpix = any(len(reg_by_id) == 12 * (4 ** order) for order in range(0, 7))
+    if not is_full_healpix and len(regions) <= 32:
+        bucket_a_small: list[str] = []
+        bucket_b_small: list[str] = []
+        bucket_other_small: list[str] = []
+        for r_pref in regions:
+            ra_s, dec_s = _probe_region_sample_radec(client, r_pref)
+            if ra_s.size > 0:
+                corr_s = silicon_filter.corridor_mask(ra_s, dec_s)
+                ra_s, dec_s = ra_s[corr_s], dec_s[corr_s]
+            if ra_s.size == 0:
+                bucket_other_small.append(r_pref)
+                continue
+            if stratify_by == "high_dec":
+                if np.any(np.abs(dec_s) > 60.0):
+                    bucket_a_small.append(r_pref)
+                else:
+                    bucket_b_small.append(r_pref)
+            elif stratify_by == "galactic_b":
+                abs_b = np.abs(icrs_to_galactic_lat_deg(ra_s, dec_s))
+                if np.any(abs_b < 10.0):
+                    bucket_a_small.append(r_pref)
+                elif np.any(abs_b >= 20.0):
+                    bucket_b_small.append(r_pref)
+                else:
+                    bucket_other_small.append(r_pref)
+            else:
+                bucket_a_small.append(r_pref)
+        return bucket_a_small, bucket_b_small, bucket_other_small
 
-    # Detectar orden HEALPix NESTED desde el conteo de regiones o sondeando 1 archivo
-    n_reg = len(reg_by_id)
+    if not reg_by_id:
+        return list(regions), [], []
+
     detected_nside: int | None = None
     for order in range(0, 7):
-        if n_reg == 12 * (4 ** order):
+        if len(reg_by_id) == 12 * (4 ** order):
             detected_nside = 1 << order
             break
-
     if detected_nside is None:
         max_id = max(reg_by_id.keys())
         for order in range(0, 7):
             if max_id < 12 * (4 ** order):
                 detected_nside = 1 << order
                 break
-
     if detected_nside is None:
-        return regions
+        return list(regions), [], []
 
-    # Verificar sobre 1 shard muestra en GaiaSource que region=RRR coincide con HEALPix NESTED
+    # Sondear 1 region en GaiaSource para confirmar numeracion HEALPix NESTED
     probe_id = sorted(reg_by_id.keys())[len(reg_by_id) // 2]
-    gs_probe_keys = client.list_parquet_keys(f"{GAIA_SOURCE_PREFIX}region={probe_id:03d}/")
-    if not gs_probe_keys:
-        gs_probe_keys = client.list_parquet_keys(reg_by_id[probe_id])
-    if gs_probe_keys:
-        pf, rf = client.open_parquet_file(gs_probe_keys[0])
-        try:
-            schema_names = set(pf.schema_arrow.names)
-            ra_col = "ra" if "ra" in schema_names else ("ra0" if "ra0" in schema_names else None)
-            dec_col = "dec" if "dec" in schema_names else ("dec0" if "dec0" in schema_names else None)
-            if ra_col is not None and dec_col is not None and pf.num_row_groups > 0:
-                t0 = pf.read_row_group(0, columns=[ra_col, dec_col]).slice(0, 8)
-                if t0.num_rows > 0:
-                    ra_s = _to_f64_clean(t0[ra_col])
-                    dec_s = _to_f64_clean(t0[dec_col])
-                    fin = np.isfinite(ra_s) & np.isfinite(dec_s)
-                    if np.any(fin):
-                        hpx_s = healpix_ang2pix_nest(detected_nside, ra_s[fin], dec_s[fin])
-                        if not np.any(hpx_s == probe_id):
-                            return regions
-        finally:
-            if rf is not None:
-                client.total_bytes_downloaded += rf.bytes_downloaded
-                client.total_range_requests += rf.num_range_requests
-                rf.close()
+    probe_pref = f"{GAIA_SOURCE_PREFIX}region={probe_id:03d}/"
+    ra_p, dec_p = _probe_region_sample_radec(client, probe_pref)
+    if ra_p.size == 0:
+        ra_p, dec_p = _probe_region_sample_radec(client, reg_by_id[probe_id])
+    if ra_p.size > 0:
+        hpx_s = healpix_ang2pix_nest(detected_nside, ra_p, dec_p)
+        if not np.any(hpx_s == probe_id):
+            return list(regions), [], []
 
-    # Muestrear malla densa dentro del corredor de la particion para cubrir todos los estratos
     part = silicon_filter.partition
     if part == "S_cal":
-        lons = np.linspace(2.0, 118.0, 90, dtype=np.float64)
+        lons = np.linspace(2.0, 118.0, 45, dtype=np.float64)
     elif part == "S_dev":
-        lons = np.linspace(122.0, 238.0, 90, dtype=np.float64)
+        lons = np.linspace(122.0, 238.0, 45, dtype=np.float64)
     else:
-        lons = np.linspace(242.0, 358.0, 90, dtype=np.float64)
-    lats = np.linspace(-87.5, 87.5, 80, dtype=np.float64)
+        lons = np.linspace(242.0, 358.0, 45, dtype=np.float64)
+    lats = np.linspace(-87.5, 87.5, 40, dtype=np.float64)
     lon_g, lat_g = np.meshgrid(lons, lats)
     ra_grid, dec_grid = _ecliptic_to_icrs_deg(lon_g.ravel(), lat_g.ravel())
 
+    # Verificar huella real de silicio en malla compacta (1800 pts) para omitir regiones vacias
     in_mask, _ = silicon_filter.filter_points(ra_grid, dec_grid)
     if not np.any(in_mask):
-        return regions
+        return list(regions), [], []
 
     ra_in = ra_grid[in_mask]
     dec_in = dec_grid[in_mask]
     reg_hits = healpix_ang2pix_nest(detected_nside, ra_in, dec_in)
     gal_b_in = icrs_to_galactic_lat_deg(ra_in, dec_in)
 
-    bucket_a: list[int] = []
-    bucket_b: list[int] = []
-    bucket_other: list[int] = []
+    bucket_a: list[str] = []
+    bucket_b: list[str] = []
+    bucket_other: list[str] = []
 
     for rid in sorted(set(int(x) for x in reg_hits.tolist())):
         if rid not in reg_by_id:
             continue
         pts_m = reg_hits == rid
+        r_pref = reg_by_id[rid]
         if stratify_by == "high_dec":
             if np.any(np.abs(dec_in[pts_m]) > 60.0):
-                bucket_a.append(rid)
+                bucket_a.append(r_pref)
             else:
-                bucket_b.append(rid)
+                bucket_b.append(r_pref)
         elif stratify_by == "galactic_b":
             abs_b = np.abs(gal_b_in[pts_m])
             if np.any(abs_b < 10.0):
-                bucket_a.append(rid)
+                bucket_a.append(r_pref)
             elif np.any(abs_b >= 20.0):
-                bucket_b.append(rid)
+                bucket_b.append(r_pref)
             else:
-                bucket_other.append(rid)
+                bucket_other.append(r_pref)
         else:
-            bucket_a.append(rid)
+            bucket_a.append(r_pref)
 
-    interleaved: list[str] = []
-    max_ab = max(len(bucket_a), len(bucket_b))
-    for i in range(max_ab):
-        if i < len(bucket_a):
-            interleaved.append(reg_by_id[bucket_a[i]])
-        if i < len(bucket_b):
-            interleaved.append(reg_by_id[bucket_b[i]])
-    for rid in bucket_other:
-        interleaved.append(reg_by_id[rid])
-    return interleaved
+    return bucket_a, bucket_b, bucket_other
+
+
+def _lazy_region_shard_keys(
+    client: GaiaDR4VOParquetClient,
+    region_prefixes: Sequence[str],
+) -> Iterator[str]:
+    """Lista shards `.parquet` perezosamente region por region (sin pre-listar todas)."""
+    for reg_pref in region_prefixes:
+        for key in client.list_parquet_keys(reg_pref):
+            yield key
 
 
 def _iter_partition_shard_keys(
@@ -509,21 +615,40 @@ def _iter_partition_shard_keys(
     silicon_filter: _PartitionSiliconFilter,
     *,
     stratify_by: str,
-) -> Iterable[str]:
-    regions = _select_ordered_partition_regions(
+) -> Iterator[str]:
+    """Itera claves `.parquet` alternando round-robin (1 shard por turno) entre estratos A y B."""
+    strata_a, strata_b, strata_other = _partition_regions_by_strata(
         client,
         product_prefix,
         silicon_filter,
         stratify_by=stratify_by,
     )
-    if not regions:
+    if not strata_a and not strata_b and not strata_other:
         for k in client.list_parquet_keys(product_prefix):
             yield k
         return
 
-    for reg_pref in regions:
-        for k in client.list_parquet_keys(reg_pref):
-            yield k
+    it_a = _lazy_region_shard_keys(client, strata_a)
+    it_b = _lazy_region_shard_keys(client, strata_b)
+    a_alive = len(strata_a) > 0
+    b_alive = len(strata_b) > 0
+
+    while a_alive or b_alive:
+        if a_alive:
+            nxt_a = next(it_a, None)
+            if nxt_a is None:
+                a_alive = False
+            else:
+                yield nxt_a
+        if b_alive:
+            nxt_b = next(it_b, None)
+            if nxt_b is None:
+                b_alive = False
+            else:
+                yield nxt_b
+
+    for k_other in _lazy_region_shard_keys(client, strata_other):
+        yield k_other
 
 
 def _to_f64_clean(col: Any) -> np.ndarray:
@@ -607,7 +732,6 @@ def load_or_build_scan_law(
         opt_cols = [obmt_col] if (obmt_col is not None and not ne_done) else []
 
         if cached_index is not None and not ne_done:
-            # Solo leer primer row-group para verificar convencion N -> E sin recargar toda la mision
             pf, rf = client.open_parquet_file(key)
             try:
                 tbl = pf.read_row_group(0, columns=req_cols + opt_cols)
@@ -649,7 +773,6 @@ def load_or_build_scan_law(
                 elif obmt_unit in ("s", "sec", "second", "seconds"):
                     obmt_ns = np.asarray(obmt_arr, dtype=np.float64) * 1.0e9
                 else:
-                    # Si el paso mediano es ~ 10/21600 rev (~4.6e-4), convertir revoluciones a ns
                     diffs = np.diff(np.asarray(obmt_arr, dtype=np.float64))
                     pos_d = diffs[np.isfinite(diffs) & (diffs > 0.0)]
                     med_step = float(np.median(pos_d)) if pos_d.size > 0 else 1.0e10
@@ -679,13 +802,13 @@ def load_or_build_scan_law(
         m1 = np.isfinite(b1) & np.isfinite(r1) & np.isfinite(d1) & np.isfinite(s1)
         m2 = np.isfinite(b2) & np.isfinite(r2) & np.isfinite(d2) & np.isfinite(s2)
         b1_parts.append(b1[m1])
-        r1_parts.append(r1[m1])
-        d1_parts.append(d1[m1])
-        s1_parts.append(s1[m1])
+        r1_parts.append(r1[m1].astype(np.float32, copy=False))
+        d1_parts.append(d1[m1].astype(np.float32, copy=False))
+        s1_parts.append(s1[m1].astype(np.float32, copy=False))
         b2_parts.append(b2[m2])
-        r2_parts.append(r2[m2])
-        d2_parts.append(d2[m2])
-        s2_parts.append(s2[m2])
+        r2_parts.append(r2[m2].astype(np.float32, copy=False))
+        d2_parts.append(d2[m2].astype(np.float32, copy=False))
+        s2_parts.append(s2[m2].astype(np.float32, copy=False))
         del tbl
 
     index = ScanLawIndex(
@@ -704,7 +827,7 @@ def load_or_build_scan_law(
 
 
 # ---------------------------------------------------------------------------
-# 4. Compuerta Etapa B1 en `S_cal`: `run_scal_b1_validation`
+# 4. Acumuladores streaming exactos y Etapa B1 en `S_cal`
 # ---------------------------------------------------------------------------
 
 
@@ -739,6 +862,12 @@ def _audit_bitmask_column(
     is_variable_transit: np.ndarray,
     is_eclipsing_transit: np.ndarray,
 ) -> list[dict[str, Any]]:
+    """Auditoria bit a bit directa en memoria (implementacion de referencia independiente)."""
+    flags_arr = np.asarray(flags_arr, dtype=np.int64)
+    hard_invalid = np.asarray(hard_invalid, dtype=bool)
+    is_constant_transit = np.asarray(is_constant_transit, dtype=bool)
+    is_variable_transit = np.asarray(is_variable_transit, dtype=bool)
+    is_eclipsing_transit = np.asarray(is_eclipsing_transit, dtype=bool)
     n_tot = int(flags_arr.size)
     n_hard = int(np.sum(hard_invalid))
     n_const = int(np.sum(is_constant_transit))
@@ -755,7 +884,6 @@ def _audit_bitmask_column(
         r_const = (float(np.sum(active & is_constant_transit)) / float(n_const)) if n_const > 0 else 0.0
         r_var = (float(np.sum(active & is_variable_transit)) / float(n_var)) if n_var > 0 else 0.0
         r_ecl = (float(np.sum(active & is_eclipsing_transit)) / float(n_ecl)) if n_ecl > 0 else 0.0
-
         rows.append(
             {
                 "bit": bit,
@@ -775,6 +903,297 @@ def _audit_bitmask_column(
     return rows
 
 
+def _accounting_stats(diffs_list: Sequence[int]) -> dict[str, Any]:
+    if not diffs_list:
+        return {"n_sources": 0, "exact_match_fraction": 0.0, "median_abs_diff": None}
+    arr_d = np.asarray(diffs_list, dtype=np.float64)
+    return {
+        "n_sources": int(arr_d.size),
+        "exact_match_fraction": float(np.mean(arr_d == 0.0)),
+        "median_abs_diff": float(np.median(arr_d)),
+        "max_abs_diff": float(np.max(arr_d)),
+    }
+
+
+def _compute_accounting_direct(
+    all_ep_sid: np.ndarray,
+    all_ep_nobs: np.ndarray,
+    hard_invalid: np.ndarray,
+    asp_by_sid: Mapping[Any, tuple[int, int, int, int, int, bool]],
+    sources: Iterable[Any],
+) -> dict[str, Any]:
+    """Reconciliacion contable directa en memoria (referencia para pruebas de equivalencia)."""
+    sum_gnobs_by_sid: dict[Any, int] = {}
+    n_val_tr_by_sid: dict[Any, int] = {}
+    for sid_item, gn_val, inv_val in zip(
+        np.asarray(all_ep_sid).tolist(),
+        np.asarray(all_ep_nobs).tolist(),
+        np.asarray(hard_invalid, dtype=bool).tolist(),
+    ):
+        sum_gnobs_by_sid[sid_item] = sum_gnobs_by_sid.get(sid_item, 0) + max(0, int(gn_val))
+        if not inv_val:
+            n_val_tr_by_sid[sid_item] = n_val_tr_by_sid.get(sid_item, 0) + 1
+        else:
+            n_val_tr_by_sid.setdefault(sid_item, 0)
+
+    d_sum: list[int] = []
+    d_ntr: list[int] = []
+    d_cu: list[int] = []
+    d_cuo: list[int] = []
+    for sid_item in sorted(sources):
+        p_nobs, p_ncal, p_nunc, p_nout, _, _ = asp_by_sid[sid_item]
+        d_sum.append(abs(sum_gnobs_by_sid.get(sid_item, 0) - p_nobs))
+        d_ntr.append(abs(n_val_tr_by_sid.get(sid_item, 0) - p_nobs))
+        d_cu.append(abs(p_nobs - (p_ncal + p_nunc)))
+        d_cuo.append(abs(p_nobs - (p_ncal + p_nunc + p_nout)))
+    return {
+        "sum_g_n_obs_vs_phot_g_n_obs": _accounting_stats(d_sum),
+        "n_valid_transits_vs_phot_g_n_obs": _accounting_stats(d_ntr),
+        "phot_g_n_obs_vs_cal_plus_uncal": _accounting_stats(d_cu),
+        "phot_g_n_obs_vs_cal_uncal_outlier": _accounting_stats(d_cuo),
+    }
+
+
+class _BitColumnStreamingAccumulator:
+    """Acumulador incremental exacto O(1) en RAM para banderas de 32 bits (`0..31`)."""
+
+    def __init__(self) -> None:
+        self.n_total: int = 0
+        self.n_hard_invalid: int = 0
+        self.n_const: int = 0
+        self.n_var: int = 0
+        self.n_ecl: int = 0
+        self.bit_active: np.ndarray = np.zeros(32, dtype=np.int64)
+        self.bit_co_hard_invalid: np.ndarray = np.zeros(32, dtype=np.int64)
+        self.bit_const: np.ndarray = np.zeros(32, dtype=np.int64)
+        self.bit_var: np.ndarray = np.zeros(32, dtype=np.int64)
+        self.bit_ecl: np.ndarray = np.zeros(32, dtype=np.int64)
+
+    def update(
+        self,
+        flags_arr: np.ndarray,
+        hard_invalid: np.ndarray,
+        is_constant_transit: np.ndarray,
+        is_variable_transit: np.ndarray,
+        is_eclipsing_transit: np.ndarray,
+    ) -> None:
+        f_i64 = np.asarray(flags_arr, dtype=np.int64)
+        if f_i64.size == 0:
+            return
+        inv_b = np.asarray(hard_invalid, dtype=bool)
+        con_b = np.asarray(is_constant_transit, dtype=bool)
+        var_b = np.asarray(is_variable_transit, dtype=bool)
+        ecl_b = np.asarray(is_eclipsing_transit, dtype=bool)
+
+        self.n_total += int(f_i64.size)
+        self.n_hard_invalid += int(np.sum(inv_b))
+        self.n_const += int(np.sum(con_b))
+        self.n_var += int(np.sum(var_b))
+        self.n_ecl += int(np.sum(ecl_b))
+
+        active_mat = (f_i64[None, :] & _BIT_MASKS_32_COL) != 0  # (32, M)
+        self.bit_active += np.sum(active_mat, axis=1, dtype=np.int64)
+        if np.any(inv_b):
+            self.bit_co_hard_invalid += np.sum(active_mat[:, inv_b], axis=1, dtype=np.int64)
+        if np.any(con_b):
+            self.bit_const += np.sum(active_mat[:, con_b], axis=1, dtype=np.int64)
+        if np.any(var_b):
+            self.bit_var += np.sum(active_mat[:, var_b], axis=1, dtype=np.int64)
+        if np.any(ecl_b):
+            self.bit_ecl += np.sum(active_mat[:, ecl_b], axis=1, dtype=np.int64)
+
+    def finalize(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for bit in range(32):
+            mask_val = 1 << bit
+            n_act = int(self.bit_active[bit])
+            co_inv = int(self.bit_co_hard_invalid[bit])
+            r_tot = (float(n_act) / float(self.n_total)) if self.n_total > 0 else 0.0
+            r_const = (
+                float(self.bit_const[bit]) / float(self.n_const)
+                if self.n_const > 0
+                else 0.0
+            )
+            r_var = (
+                float(self.bit_var[bit]) / float(self.n_var)
+                if self.n_var > 0
+                else 0.0
+            )
+            r_ecl = (
+                float(self.bit_ecl[bit]) / float(self.n_ecl)
+                if self.n_ecl > 0
+                else 0.0
+            )
+            rows.append(
+                {
+                    "bit": bit,
+                    "bitmask_int": mask_val,
+                    "n_active": n_act,
+                    "prevalence_total": r_tot,
+                    "n_co_hard_invalid": co_inv,
+                    "frac_hard_invalid_when_active": (
+                        float(co_inv) / float(n_act) if n_act > 0 else 0.0
+                    ),
+                    "frac_active_when_hard_invalid": (
+                        float(co_inv) / float(self.n_hard_invalid)
+                        if self.n_hard_invalid > 0
+                        else 0.0
+                    ),
+                    "rate_constant": r_const,
+                    "rate_variable": r_var,
+                    "rate_eclipsing": r_ecl,
+                    "enrichment_var_over_const": _safe_ratio(r_var, r_const),
+                    "enrichment_ecl_over_const": _safe_ratio(r_ecl, r_const),
+                }
+            )
+        return rows
+
+
+class B1bStreamingAccumulator:
+    """Acumulador streaming completo para Etapa B1(b) (banderas `0..31` + contabilidad por fuente)."""
+
+    def __init__(self) -> None:
+        self.proc_acc = _BitColumnStreamingAccumulator()
+        self.acq_acc = _BitColumnStreamingAccumulator()
+        self.ccd_acc = _BitColumnStreamingAccumulator()
+        self.diff_by_sid: dict[Any, tuple[int, int, int, int]] = {}
+        self.n_sources_audited: int = 0
+
+    def ingest_shard_epochs_and_finalize_sources(
+        self,
+        epoch_chunks: Iterable[Mapping[str, np.ndarray]],
+        asp_by_sid: Mapping[Any, tuple[int, int, int, int, int, bool]],
+        asf_by_sid: Mapping[Any, tuple[str, str]],
+    ) -> set[Any]:
+        """Procesa los chunks de `EpochPhotometry` de un shard y cierra su contabilidad."""
+        sum_gnobs_by_sid: dict[Any, int] = {}
+        n_val_tr_by_sid: dict[Any, int] = {}
+        seen_ep_sids: set[Any] = set()
+
+        for chunk in epoch_chunks:
+            ep_sid = chunk["source_id"]
+            if ep_sid.size == 0:
+                continue
+            # Conservar solo fuentes con registro simultaneo en AllSourcePhotometry y AllSourceFlags
+            keep_mask = np.array(
+                [(s in asp_by_sid) and (s in asf_by_sid) for s in ep_sid.tolist()],
+                dtype=bool,
+            )
+            if not np.any(keep_mask):
+                continue
+
+            sub_sid = ep_sid[keep_mask]
+            sub_time = chunk["g_obs_time"][keep_mask]
+            sub_sig = chunk["g_flux_error"][keep_mask]
+            sub_nobs = chunk["g_n_obs"][keep_mask]
+            sub_acq = chunk["transit_acq_flags"][keep_mask]
+            sub_proc = chunk["transit_proc_flags"][keep_mask]
+            sub_ccd = (
+                chunk["phot_ccd_proc_flags"][keep_mask]
+                if "phot_ccd_proc_flags" in chunk
+                else np.zeros(sub_sid.size, dtype=np.int64)
+            )
+
+            hard_inv = (
+                (sub_nobs <= 0)
+                | (~np.isfinite(sub_time))
+                | (~np.isfinite(sub_sig))
+                | (sub_sig <= 0.0)
+            )
+
+            n_m = sub_sid.size
+            is_var = np.zeros(n_m, dtype=bool)
+            is_const = np.zeros(n_m, dtype=bool)
+            is_ecl = np.zeros(n_m, dtype=bool)
+
+            for i_t, sid_item in enumerate(sub_sid.tolist()):
+                vflag, vclass = asf_by_sid[sid_item]
+                vf_up = vflag.upper()
+                if "VAR" in vf_up and "NOT" not in vf_up:
+                    is_var[i_t] = True
+                else:
+                    is_const[i_t] = True
+                if "ECL" in vclass.upper():
+                    is_ecl[i_t] = True
+
+            self.proc_acc.update(sub_proc, hard_inv, is_const, is_var, is_ecl)
+            self.acq_acc.update(sub_acq, hard_inv, is_const, is_var, is_ecl)
+            self.ccd_acc.update(sub_ccd, hard_inv, is_const, is_var, is_ecl)
+
+            for sid_item, gn_val, inv_val in zip(
+                sub_sid.tolist(), sub_nobs.tolist(), hard_inv.tolist()
+            ):
+                seen_ep_sids.add(sid_item)
+                sum_gnobs_by_sid[sid_item] = sum_gnobs_by_sid.get(sid_item, 0) + max(
+                    0, int(gn_val)
+                )
+                if not inv_val:
+                    n_val_tr_by_sid[sid_item] = n_val_tr_by_sid.get(sid_item, 0) + 1
+                else:
+                    n_val_tr_by_sid.setdefault(sid_item, 0)
+
+        for sid_item in sorted(seen_ep_sids):
+            p_nobs, p_ncal, p_nunc, p_nout, _, _ = asp_by_sid[sid_item]
+            self.diff_by_sid[sid_item] = (
+                abs(sum_gnobs_by_sid.get(sid_item, 0) - p_nobs),
+                abs(n_val_tr_by_sid.get(sid_item, 0) - p_nobs),
+                abs(p_nobs - (p_ncal + p_nunc)),
+                abs(p_nobs - (p_ncal + p_nunc + p_nout)),
+            )
+
+        self.n_sources_audited = len(self.diff_by_sid)
+        return seen_ep_sids
+
+    def accounting_summary(self) -> dict[str, Any]:
+        # Orden global por source_id, identico al calculo directo en memoria
+        ordered = [self.diff_by_sid[s] for s in sorted(self.diff_by_sid)]
+        return {
+            "sum_g_n_obs_vs_phot_g_n_obs": _accounting_stats([d[0] for d in ordered]),
+            "n_valid_transits_vs_phot_g_n_obs": _accounting_stats([d[1] for d in ordered]),
+            "phot_g_n_obs_vs_cal_plus_uncal": _accounting_stats([d[2] for d in ordered]),
+            "phot_g_n_obs_vs_cal_uncal_outlier": _accounting_stats([d[3] for d in ordered]),
+        }
+
+
+
+def _confirm_bounded_unique_candidates(
+    cand_sids: Sequence[Any],
+    cand_ras: np.ndarray,
+    cand_decs: np.ndarray,
+    quota_remaining: int,
+    silicon_filter: _PartitionSiliconFilter,
+    rejected_sids: set[Any],
+    *,
+    min_batch: int = 32,
+) -> list[Any]:
+    """Valida en `tess-point` lotes acotados (`2 * cuota_restante`) de estrellas unicas."""
+    if quota_remaining <= 0 or len(cand_sids) == 0:
+        return []
+
+    confirmed: list[Any] = []
+    cursor = 0
+    n_cands = len(cand_sids)
+
+    while cursor < n_cands and len(confirmed) < quota_remaining:
+        need = quota_remaining - len(confirmed)
+        batch_len = max(int(min_batch), 2 * need)
+        stop = min(n_cands, cursor + batch_len)
+        in_part, _ = silicon_filter.filter_points(
+            cand_ras[cursor:stop],
+            cand_decs[cursor:stop],
+        )
+        for rel_i, ok in enumerate(in_part.tolist()):
+            sid_item = cand_sids[cursor + rel_i]
+            if ok:
+                if len(confirmed) < quota_remaining:
+                    confirmed.append(sid_item)
+            else:
+                rejected_sids.add(sid_item)
+        cursor = stop
+
+    return confirmed
+
+
 def run_scal_b1_validation(
     manifest_path: Path | str | PartitionManifest,
     output_json_path: Path | str,
@@ -789,6 +1208,7 @@ def run_scal_b1_validation(
     max_scan_gap_s: float = 60.0,
     max_fov_sep_deg: float = 1.0,
     is_synthetic: bool = False,
+    verbose: bool = True,
 ) -> dict[str, Any]:
     """Ejecuta la validacion Etapa B1 en `S_cal` (B1a + B1b) estrictamente SIN leer flujos.
 
@@ -818,22 +1238,217 @@ def run_scal_b1_validation(
             partition="S_cal",
             use_tess_point=use_tess_point,
         )
+        _log_progress(
+            verbose,
+            "B1-init",
+            f"Filtro S_cal inicializado (active_tess_point={scal_filter.active_tess_point}).",
+        )
 
         scan_cache_file = resolved_cache / "commanded_scan_law_index.npz"
+        _log_progress(verbose, "ScanLaw", f"Cargando CommandedScanLaw (cache={scan_cache_file}).")
         scan_law_index, ne_report = load_or_build_scan_law(
             active_client,
             cache_path=scan_cache_file,
             verify_ne=True,
         )
+        _log_progress(
+            verbose,
+            "ScanLaw",
+            f"ScanLaw lista: N_fov1={scan_law_index.bjd_fov1.size}, "
+            f"angles_dtype={scan_law_index.ra_fov1_deg.dtype}, "
+            f"ne_ok={ne_report.get('is_ne_convention')}.",
+        )
 
         # -------------------------------------------------------------------
         # B1(a): Cruce (source_id, transit_id) GoldenSample <-> EpochPhotometry
         # -------------------------------------------------------------------
+        b1a_target_total = (
+            int(min_b1a_sources)
+            if is_synthetic
+            else int(np.ceil(1.10 * float(min_b1a_sources)))
+        )
+        quota_high_dec = max(1, b1a_target_total // 2)
+        quota_low_dec = max(1, b1a_target_total - quota_high_dec)
+
         golden_records: dict[tuple[Any, int], tuple[float, float, float, float, float]] = {}
-        golden_sources_seen: set[Any] = set()
+        confirmed_high_sids: set[Any] = set()
+        confirmed_low_sids: set[Any] = set()
+        rejected_b1a_sids: set[Any] = set()
         golden_ref_keys_by_sid: dict[Any, str] = {}
-        saw_high_dec = False
-        saw_low_dec = False
+        synthetic_overflow_pool: list[tuple[str, Any, float, float]] = []
+
+        golden_cols = (
+            "source_id",
+            "transit_id",
+            "ra0",
+            "dec0",
+            "obs_time_tcb",
+            "obs_time_bary_corr",
+            "scan_pos_angle",
+        )
+
+        def _store_golden_subset(sub_tbl: Any, psa_unit: str) -> None:
+            if sub_tbl.num_rows == 0:
+                return
+            norm_g = normalize_golden_epoch_astrometry_table(
+                sub_tbl,
+                scan_pos_angle_unit=psa_unit,
+            )
+            for idx in range(norm_g["source_id"].size):
+                sid_v = norm_g["source_id"][idx].item()
+                tid_v = int(norm_g["transit_id"][idx])
+                golden_records[(sid_v, tid_v)] = (
+                    float(norm_g["ra0_deg"][idx]),
+                    float(norm_g["dec0_deg"][idx]),
+                    float(norm_g["obs_time_tcb_mean_ns"][idx]),
+                    float(norm_g["obs_time_bary_corr_mean_ns"][idx]),
+                    float(norm_g["scan_pos_angle_rad"][idx]),
+                )
+            del norm_g
+
+        def _scan_golden_shard_for_quotas(
+            g_key: str,
+            target_high_total: int,
+            target_low_total: int,
+            record_overflow: bool,
+        ) -> None:
+            _, g_xml = active_client.inspect_schema_and_xml(g_key)
+            psa_unit = g_xml.get("scan_pos_angle", {}).get("unit", "")
+            shard_confirmed: set[Any] = set()
+            last_rg = -1
+            early_stopped = False
+
+            rg_iter = active_client.iter_row_groups(g_key, golden_cols)
+            try:
+                for rg_idx, _, rg_tbl in rg_iter:
+                    last_rg = rg_idx
+                    if rg_tbl.num_rows == 0:
+                        del rg_tbl
+                        continue
+
+                    sid_col_np = rg_tbl["source_id"].to_numpy(zero_copy_only=False)
+                    ra_col_np = _to_f64_clean(rg_tbl["ra0"])
+                    dec_col_np = _to_f64_clean(rg_tbl["dec0"])
+
+                    rem_hi = target_high_total - len(confirmed_high_sids)
+                    rem_lo = target_low_total - len(confirmed_low_sids)
+                    hi_cands: list[Any] = []
+                    lo_cands: list[Any] = []
+
+                    if rem_hi > 0 or rem_lo > 0 or record_overflow:
+                        corr_m = scal_filter.corridor_mask(ra_col_np, dec_col_np)
+                        if np.any(corr_m):
+                            c_sids = sid_col_np[corr_m]
+                            c_ras = ra_col_np[corr_m]
+                            c_decs = dec_col_np[corr_m]
+                            _, first_idx = np.unique(c_sids, return_index=True)
+                            first_idx = np.sort(first_idx)
+
+                            hi_ras: list[float] = []
+                            hi_decs: list[float] = []
+                            lo_ras: list[float] = []
+                            lo_decs: list[float] = []
+
+                            known = confirmed_high_sids | confirmed_low_sids | rejected_b1a_sids
+                            for u_i in first_idx.tolist():
+                                sid_u = c_sids[u_i].item()
+                                if sid_u in known:
+                                    continue
+                                ra_u = float(c_ras[u_i])
+                                dec_u = float(c_decs[u_i])
+                                if abs(dec_u) > 60.0:
+                                    hi_cands.append(sid_u)
+                                    hi_ras.append(ra_u)
+                                    hi_decs.append(dec_u)
+                                else:
+                                    lo_cands.append(sid_u)
+                                    lo_ras.append(ra_u)
+                                    lo_decs.append(dec_u)
+
+                            if rem_hi > 0 and hi_cands:
+                                new_hi = _confirm_bounded_unique_candidates(
+                                    hi_cands,
+                                    np.asarray(hi_ras, dtype=np.float64),
+                                    np.asarray(hi_decs, dtype=np.float64),
+                                    rem_hi,
+                                    scal_filter,
+                                    rejected_b1a_sids,
+                                )
+                                confirmed_high_sids.update(new_hi)
+                                shard_confirmed.update(new_hi)
+                                for s_new in new_hi:
+                                    golden_ref_keys_by_sid.setdefault(s_new, g_key)
+
+                            if record_overflow and hi_cands:
+                                for s_ov, r_ov, d_ov in zip(hi_cands, hi_ras, hi_decs):
+                                    if (
+                                        s_ov not in confirmed_high_sids
+                                        and s_ov not in rejected_b1a_sids
+                                    ):
+                                        synthetic_overflow_pool.append((g_key, s_ov, r_ov, d_ov))
+
+                            if rem_lo > 0 and lo_cands:
+                                new_lo = _confirm_bounded_unique_candidates(
+                                    lo_cands,
+                                    np.asarray(lo_ras, dtype=np.float64),
+                                    np.asarray(lo_decs, dtype=np.float64),
+                                    rem_lo,
+                                    scal_filter,
+                                    rejected_b1a_sids,
+                                )
+                                confirmed_low_sids.update(new_lo)
+                                shard_confirmed.update(new_lo)
+                                for s_new in new_lo:
+                                    golden_ref_keys_by_sid.setdefault(s_new, g_key)
+
+                            if record_overflow and lo_cands:
+                                for s_ov, r_ov, d_ov in zip(lo_cands, lo_ras, lo_decs):
+                                    if (
+                                        s_ov not in confirmed_low_sids
+                                        and s_ov not in rejected_b1a_sids
+                                    ):
+                                        synthetic_overflow_pool.append((g_key, s_ov, r_ov, d_ov))
+
+                    # Retener TODOS los transitos en este row-group de estrellas ya confirmadas
+                    active_wanted = shard_confirmed | (
+                        (confirmed_high_sids | confirmed_low_sids)
+                        & set(np.unique(sid_col_np).tolist())
+                    )
+                    if active_wanted:
+                        wanted_arr = np.asarray(sorted(active_wanted))
+                        sub_rg = filter_table_by_source_ids(rg_tbl, wanted_arr)
+                        _store_golden_subset(sub_rg, psa_unit)
+                        del sub_rg
+                    del rg_tbl
+
+                    rem_hi_after = target_high_total - len(confirmed_high_sids)
+                    rem_lo_after = target_low_total - len(confirmed_low_sids)
+                    both_filled = rem_hi_after <= 0 and rem_lo_after <= 0
+                    stratum_saturated = bool(shard_confirmed) and (
+                        (rem_hi_after <= 0 and len(lo_cands) == 0)
+                        or (rem_lo_after <= 0 and len(hi_cands) == 0)
+                    )
+                    if both_filled or (not record_overflow and stratum_saturated):
+                        early_stopped = True
+                        break
+            finally:
+                rg_iter.close()
+
+            # Recoger transitos restantes de shard_confirmed en row-groups posteriores con poda min/max
+            if early_stopped and shard_confirmed and last_rg >= 0:
+                tail_arr = np.asarray(sorted(shard_confirmed))
+                tail_iter = active_client.iter_row_groups(
+                    g_key,
+                    golden_cols,
+                    target_source_ids=tail_arr,
+                    start_row_group=last_rg + 1,
+                )
+                try:
+                    for _, _, tail_tbl in tail_iter:
+                        _store_golden_subset(tail_tbl, psa_unit)
+                        del tail_tbl
+                finally:
+                    tail_iter.close()
 
         for g_key in _iter_partition_shard_keys(
             active_client,
@@ -841,57 +1456,91 @@ def run_scal_b1_validation(
             scal_filter,
             stratify_by="high_dec",
         ):
-            _, g_xml = active_client.inspect_schema_and_xml(g_key)
-            psa_unit = g_xml.get("scan_pos_angle", {}).get("unit", "")
-            g_tbl = active_client.read_key_columns(
-                g_key,
-                (
-                    "source_id",
-                    "transit_id",
-                    "ra0",
-                    "dec0",
-                    "obs_time_tcb",
-                    "obs_time_bary_corr",
-                    "scan_pos_angle",
-                ),
-            )
-            norm_g = normalize_golden_epoch_astrometry_table(
-                g_tbl,
-                scan_pos_angle_unit=psa_unit,
-            )
-            if norm_g["source_id"].size == 0:
-                continue
-
-            in_scal, _ = scal_filter.filter_points(norm_g["ra0_deg"], norm_g["dec0_deg"])
-            if not np.any(in_scal):
-                continue
-
-            keep_i = np.flatnonzero(in_scal)
-            for idx in keep_i.tolist():
-                sid_v = norm_g["source_id"][idx].item()
-                tid_v = int(norm_g["transit_id"][idx])
-                ra_v = float(norm_g["ra0_deg"][idx])
-                dec_v = float(norm_g["dec0_deg"][idx])
-                golden_records[(sid_v, tid_v)] = (
-                    ra_v,
-                    dec_v,
-                    float(norm_g["obs_time_tcb_mean_ns"][idx]),
-                    float(norm_g["obs_time_bary_corr_mean_ns"][idx]),
-                    float(norm_g["scan_pos_angle_rad"][idx]),
-                )
-                golden_sources_seen.add(sid_v)
-                golden_ref_keys_by_sid.setdefault(sid_v, g_key)
-                if abs(dec_v) > 60.0:
-                    saw_high_dec = True
-                else:
-                    saw_low_dec = True
-
             if (
-                len(golden_sources_seen) >= int(min_b1a_sources)
-                and (saw_high_dec or is_synthetic)
-                and (saw_low_dec or is_synthetic)
+                len(confirmed_high_sids) >= quota_high_dec
+                and len(confirmed_low_sids) >= quota_low_dec
             ):
                 break
+            _scan_golden_shard_for_quotas(
+                g_key,
+                quota_high_dec,
+                quota_low_dec,
+                record_overflow=bool(is_synthetic),
+            )
+            _log_progress(
+                verbose,
+                "B1a",
+                f"Shard {Path(g_key).name}: high_dec={len(confirmed_high_sids)}/{quota_high_dec}, "
+                f"low_dec={len(confirmed_low_sids)}/{quota_low_dec}, "
+                f"transitos={len(golden_records)}.",
+            )
+
+        # En modo SINTETICO con un solo estrato poblado, completar min_b1a_sources sin exigir ambos
+        total_b1a_selected = len(confirmed_high_sids) + len(confirmed_low_sids)
+        if is_synthetic and total_b1a_selected < int(min_b1a_sources) and synthetic_overflow_pool:
+            rem_syn = int(min_b1a_sources) - total_b1a_selected
+            ov_by_key: dict[str, list[tuple[Any, float, float]]] = {}
+            seen_ov: set[Any] = set()
+            for gk_ov, s_ov, r_ov, d_ov in synthetic_overflow_pool:
+                if (
+                    s_ov in seen_ov
+                    or s_ov in confirmed_high_sids
+                    or s_ov in confirmed_low_sids
+                    or s_ov in rejected_b1a_sids
+                ):
+                    continue
+                seen_ov.add(s_ov)
+                ov_by_key.setdefault(gk_ov, []).append((s_ov, r_ov, d_ov))
+
+            for gk_ov, items_ov in ov_by_key.items():
+                if rem_syn <= 0:
+                    break
+                c_sids_ov = [it[0] for it in items_ov]
+                c_ras_ov = np.asarray([it[1] for it in items_ov], dtype=np.float64)
+                c_decs_ov = np.asarray([it[2] for it in items_ov], dtype=np.float64)
+                added_ov = _confirm_bounded_unique_candidates(
+                    c_sids_ov,
+                    c_ras_ov,
+                    c_decs_ov,
+                    rem_syn,
+                    scal_filter,
+                    rejected_b1a_sids,
+                )
+                if not added_ov:
+                    continue
+                rem_syn -= len(added_ov)
+                for s_add in added_ov:
+                    golden_ref_keys_by_sid.setdefault(s_add, gk_ov)
+                    idx_add = c_sids_ov.index(s_add)
+                    if abs(float(c_decs_ov[idx_add])) > 60.0:
+                        confirmed_high_sids.add(s_add)
+                    else:
+                        confirmed_low_sids.add(s_add)
+                _, g_xml_ov = active_client.inspect_schema_and_xml(gk_ov)
+                psa_u_ov = g_xml_ov.get("scan_pos_angle", {}).get("unit", "")
+                add_arr = np.asarray(sorted(added_ov))
+                for _, _, rg_ov in active_client.iter_row_groups(
+                    gk_ov, golden_cols, target_source_ids=add_arr
+                ):
+                    if rg_ov.num_rows > 0:
+                        ng_ov = normalize_golden_epoch_astrometry_table(
+                            rg_ov, scan_pos_angle_unit=psa_u_ov
+                        )
+                        for idx in range(ng_ov["source_id"].size):
+                            golden_records[
+                                (ng_ov["source_id"][idx].item(), int(ng_ov["transit_id"][idx]))
+                            ] = (
+                                float(ng_ov["ra0_deg"][idx]),
+                                float(ng_ov["dec0_deg"][idx]),
+                                float(ng_ov["obs_time_tcb_mean_ns"][idx]),
+                                float(ng_ov["obs_time_bary_corr_mean_ns"][idx]),
+                                float(ng_ov["scan_pos_angle_rad"][idx]),
+                            )
+                        del ng_ov
+                    del rg_ov
+
+        golden_sources_count = len(confirmed_high_sids) + len(confirmed_low_sids)
+        del synthetic_overflow_pool, rejected_b1a_sids
 
         # Agrupar source_id de GoldenSample por shard de EpochPhotometry correspondiente
         ep_keys_to_sids: dict[str, list[Any]] = {}
@@ -933,40 +1582,44 @@ def run_scal_b1_validation(
         seen_join_pairs: set[tuple[Any, int]] = set()
         for ep_key, sid_bucket in ep_keys_to_sids.items():
             target_arr = np.asarray(sorted(set(sid_bucket)))
-            ep_tbl = active_client.read_key_columns(
-                ep_key,
-                b1a_ep_cols,
-                target_source_ids=target_arr,
-            )
-            norm_ep = normalize_epoch_photometry_table(ep_tbl, target_source_ids=target_arr)
-            for s_v, tr_v, gt_v in zip(
-                norm_ep["source_id"].tolist(),
-                norm_ep["transit_id"].tolist(),
-                norm_ep["g_obs_time"].tolist(),
+            for _, _, ep_rg in active_client.iter_row_groups(
+                ep_key, b1a_ep_cols, target_source_ids=target_arr
             ):
-                pair_k = (s_v, int(tr_v))
-                if pair_k in seen_join_pairs:
+                if ep_rg.num_rows == 0:
+                    del ep_rg
                     continue
-                g_match = golden_records.get(pair_k)
-                if g_match is None or not np.isfinite(float(gt_v)):
-                    continue
-                seen_join_pairs.add(pair_k)
-                joined_sids.add(s_v)
-                j_g_obs_time.append(float(gt_v))
-                j_ra0.append(g_match[0])
-                j_dec0.append(g_match[1])
-                j_tcb_ns.append(g_match[2])
-                j_bary_ns.append(g_match[3])
-                j_psa_rad.append(g_match[4])
+                norm_ep = normalize_epoch_photometry_table(ep_rg, target_source_ids=target_arr)
+                for s_v, tr_v, gt_v in zip(
+                    norm_ep["source_id"].tolist(),
+                    norm_ep["transit_id"].tolist(),
+                    norm_ep["g_obs_time"].tolist(),
+                ):
+                    pair_k = (s_v, int(tr_v))
+                    if pair_k in seen_join_pairs:
+                        continue
+                    g_match = golden_records.get(pair_k)
+                    if g_match is None or not np.isfinite(float(gt_v)):
+                        continue
+                    seen_join_pairs.add(pair_k)
+                    joined_sids.add(s_v)
+                    j_g_obs_time.append(float(gt_v))
+                    j_ra0.append(g_match[0])
+                    j_dec0.append(g_match[1])
+                    j_tcb_ns.append(g_match[2])
+                    j_bary_ns.append(g_match[3])
+                    j_psa_rad.append(g_match[4])
+                del norm_ep, ep_rg
 
+        n_joined_sources = len(joined_sids)
         g_time_arr = np.asarray(j_g_obs_time, dtype=np.float64)
         ra0_arr = np.asarray(j_ra0, dtype=np.float64)
         dec0_arr = np.asarray(j_dec0, dtype=np.float64)
         tcb_ns_arr = np.asarray(j_tcb_ns, dtype=np.float64)
         bary_ns_arr = np.asarray(j_bary_ns, dtype=np.float64)
         psa_gold_arr = np.asarray(j_psa_rad, dtype=np.float64)
+        n_joined_transits = int(g_time_arr.size)
 
-        if g_time_arr.size > 0:
+        if n_joined_transits > 0:
             t_with_bary_d = (tcb_ns_arr + bary_ns_arr) / 86_400.0e9
             t_no_bary_d = tcb_ns_arr / 86_400.0e9
             dt_bary_s = np.abs(g_time_arr - t_with_bary_d) * 86_400.0
@@ -1005,6 +1658,7 @@ def run_scal_b1_validation(
                 "median_abs_dt_without_bary_corr_s": float(np.median(dt_nobary_s)),
                 "p99_abs_dt_without_bary_corr_s": float(np.percentile(dt_nobary_s, 99.0)),
             }
+            del recon_tp, dpsi_tp, dpsi_untrans
         else:
             match_rate = 0.0
             tp_global = _residual_summary_deg(np.empty(0, dtype=np.float64))
@@ -1020,7 +1674,7 @@ def run_scal_b1_validation(
 
         ne_verified = bool(ne_report.get("is_ne_convention", False))
         b1a_passed = bool(
-            len(joined_sids) >= int(min_b1a_sources)
+            n_joined_sources >= int(min_b1a_sources)
             and ne_verified
             and match_rate >= 0.995
             and tp_global["median_abs_deg"] is not None
@@ -1030,23 +1684,55 @@ def run_scal_b1_validation(
             and tp_global["mean_bias_deg"] is not None
             and abs(tp_global["mean_bias_deg"]) < 0.10
         )
+        n_high_confirmed = len(confirmed_high_sids)
+        n_low_confirmed = len(confirmed_low_sids)
+
+        # Liberar explicitamente estructuras de B1(a) y ScanLawIndex antes de iniciar B1(b)
+        del (
+            golden_records,
+            confirmed_high_sids,
+            confirmed_low_sids,
+            golden_ref_keys_by_sid,
+            ep_keys_to_sids,
+            joined_sids,
+            seen_join_pairs,
+            j_g_obs_time,
+            j_ra0,
+            j_dec0,
+            j_tcb_ns,
+            j_bary_ns,
+            j_psa_rad,
+            g_time_arr,
+            ra0_arr,
+            dec0_arr,
+            tcb_ns_arr,
+            bary_ns_arr,
+            psa_gold_arr,
+            scan_law_index,
+        )
+        gc.collect()
+        _log_progress(
+            verbose,
+            "B1a-done",
+            f"b1a_passed={b1a_passed} (fuentes={n_joined_sources}, high={n_high_confirmed}, "
+            f"low={n_low_confirmed}, transitos={n_joined_transits}); memoria B1a/ScanLaw liberada.",
+        )
 
         # -------------------------------------------------------------------
-        # B1(b): Auditoria bit a bit en S_cal (>= 5000 fuentes, sin VariEpochFlags)
+        # B1(b): Auditoria bit a bit streaming en S_cal (sin VariEpochFlags)
         # -------------------------------------------------------------------
         xml_descriptions: dict[str, dict[str, Any]] = {}
         b1b_sources_collected: set[Any] = set()
+        b1b_rejected_sids: set[Any] = set()
+        b1b_acc = B1bStreamingAccumulator()
 
-        ep_sid_chunks: list[np.ndarray] = []
-        ep_time_chunks: list[np.ndarray] = []
-        ep_sig_chunks: list[np.ndarray] = []
-        ep_nobs_chunks: list[np.ndarray] = []
-        ep_acq_chunks: list[np.ndarray] = []
-        ep_proc_chunks: list[np.ndarray] = []
-        ep_ccd_chunks: list[np.ndarray] = []
-
-        asp_by_sid: dict[Any, tuple[int, int, int, int, int, bool]] = {}
-        asf_by_sid: dict[Any, tuple[str, str]] = {}
+        # Cuota maxima por shard cuando hay multiples regiones para garantizar mezcla round-robin
+        gs_regions = active_client.list_product_regions(GAIA_SOURCE_PREFIX)
+        per_shard_b1b_cap = (
+            max(1024, (int(min_b1b_sources) + 1) // 2)
+            if len(gs_regions) >= 2
+            else int(min_b1b_sources)
+        )
 
         for gs_key in _iter_partition_shard_keys(
             active_client,
@@ -1054,26 +1740,66 @@ def run_scal_b1_validation(
             scal_filter,
             stratify_by="galactic_b",
         ):
-            gs_tbl = active_client.read_key_columns(
-                gs_key,
-                ("source_id", "ra", "dec"),
-            )
-            if gs_tbl.num_rows == 0:
+            rem_total = int(min_b1b_sources) - len(b1b_sources_collected)
+            if rem_total <= 0:
+                break
+
+            shard_goal = min(rem_total, per_shard_b1b_cap)
+            shard_confirmed_sids: list[Any] = []
+
+            for _, _, gs_rg in active_client.iter_row_groups(
+                gs_key, ("source_id", "ra", "dec")
+            ):
+                if gs_rg.num_rows == 0 or len(shard_confirmed_sids) >= shard_goal:
+                    del gs_rg
+                    if len(shard_confirmed_sids) >= shard_goal:
+                        break
+                    continue
+
+                gs_sids = gs_rg["source_id"].to_numpy(zero_copy_only=False)
+                gs_ra = _to_f64_clean(gs_rg["ra"])
+                gs_dec = _to_f64_clean(gs_rg["dec"])
+                corr_gs = scal_filter.corridor_mask(gs_ra, gs_dec)
+                if np.any(corr_gs):
+                    c_sids = gs_sids[corr_gs]
+                    c_ras = gs_ra[corr_gs]
+                    c_decs = gs_dec[corr_gs]
+                    known_b1b = (
+                        b1b_sources_collected
+                        | b1b_rejected_sids
+                        | set(shard_confirmed_sids)
+                    )
+                    u_sids: list[Any] = []
+                    u_ras: list[float] = []
+                    u_decs: list[float] = []
+                    for s_i, r_i, d_i in zip(
+                        c_sids.tolist(), c_ras.tolist(), c_decs.tolist()
+                    ):
+                        if s_i not in known_b1b:
+                            known_b1b.add(s_i)
+                            u_sids.append(s_i)
+                            u_ras.append(float(r_i))
+                            u_decs.append(float(d_i))
+
+                    need_rg = shard_goal - len(shard_confirmed_sids)
+                    if need_rg > 0 and u_sids:
+                        added_gs = _confirm_bounded_unique_candidates(
+                            u_sids,
+                            np.asarray(u_ras, dtype=np.float64),
+                            np.asarray(u_decs, dtype=np.float64),
+                            need_rg,
+                            scal_filter,
+                            b1b_rejected_sids,
+                            min_batch=min(1024, max(32, len(u_sids))),
+                        )
+                        shard_confirmed_sids.extend(added_gs)
+                del gs_rg
+                if len(shard_confirmed_sids) >= shard_goal:
+                    break
+
+            if not shard_confirmed_sids:
                 continue
-            gs_sids = gs_tbl["source_id"].to_numpy(zero_copy_only=False)
-            gs_ra = _to_f64_clean(gs_tbl["ra"])
-            gs_dec = _to_f64_clean(gs_tbl["dec"])
 
-            in_scal_gs, _ = scal_filter.filter_points(gs_ra, gs_dec)
-            if not np.any(in_scal_gs):
-                continue
-
-            scal_sids_arr = gs_sids[in_scal_gs]
-            rem = int(min_b1b_sources) - len(b1b_sources_collected)
-            if rem > 0 and scal_sids_arr.size > max(rem * 2, 1024):
-                scal_sids_arr = scal_sids_arr[: max(rem * 2, 1024)]
-
-            # Leer EpochPhotometry (whitelist con phot_ccd_proc_flags opcional si esquema varia)
             ep_comp = active_client.find_companion_keys(EPOCH_PHOTOMETRY_PREFIX, gs_key)
             asp_comp = active_client.find_companion_keys(ALL_SOURCE_PHOTOMETRY_PREFIX, gs_key)
             asf_comp = active_client.find_companion_keys(ALL_SOURCE_FLAGS_PREFIX, gs_key)
@@ -1093,217 +1819,131 @@ def run_scal_b1_validation(
                     if col_interest in full_xml:
                         xml_descriptions[col_interest] = full_xml[col_interest]
 
-            shard_ep_sids: set[Any] = set()
-            for ep_k in ep_comp:
-                ep_t = active_client.read_key_columns(
-                    ep_k,
-                    (
-                        "source_id",
-                        "transit_id",
-                        "g_obs_time",
-                        "g_flux_error",
-                        "g_n_obs",
-                        "transit_acq_flags",
-                        "transit_proc_flags",
-                    ),
-                    optional_columns=("phot_ccd_proc_flags",),
-                    target_source_ids=scal_sids_arr,
-                )
-                norm_e = normalize_epoch_photometry_table(
-                    ep_t,
-                    target_source_ids=scal_sids_arr,
-                )
-                if norm_e["source_id"].size == 0:
-                    continue
-                shard_ep_sids.update(norm_e["source_id"].tolist())
-                ep_sid_chunks.append(norm_e["source_id"])
-                ep_time_chunks.append(norm_e["g_obs_time"])
-                ep_sig_chunks.append(norm_e["g_flux_error"])
-                ep_nobs_chunks.append(norm_e["g_n_obs"])
-                ep_acq_chunks.append(norm_e["transit_acq_flags"])
-                ep_proc_chunks.append(norm_e["transit_proc_flags"])
-                ep_ccd_chunks.append(
-                    norm_e.get(
-                        "phot_ccd_proc_flags",
-                        np.zeros(norm_e["source_id"].size, dtype=np.int64),
-                    )
-                )
-
-            if not shard_ep_sids:
-                continue
-            target_shard_arr = np.asarray(sorted(shard_ep_sids))
+            scal_sids_arr = np.asarray(sorted(set(shard_confirmed_sids)))
+            shard_asp: dict[Any, tuple[int, int, int, int, int, bool]] = {}
+            shard_asf: dict[Any, tuple[str, str]] = {}
 
             for asp_k in asp_comp:
                 asp_names, _ = active_client.inspect_schema_and_xml(asp_k)
-                unrel_col = "unreliable_g" if "unreliable_g" in asp_names else "unreliable_g_photometry"
-                req_asp = ["source_id", "phot_g_n_obs", "phot_g_n_cal", "phot_g_n_uncal", "phot_g_n_outlier"]
+                unrel_col = (
+                    "unreliable_g"
+                    if "unreliable_g" in asp_names
+                    else "unreliable_g_photometry"
+                )
+                req_asp = [
+                    "source_id",
+                    "phot_g_n_obs",
+                    "phot_g_n_cal",
+                    "phot_g_n_uncal",
+                    "phot_g_n_outlier",
+                ]
                 opt_asp = [c for c in ("phot_g_proc_flags", unrel_col) if c in asp_names]
                 asp_t = active_client.read_key_columns(
                     asp_k,
                     req_asp,
                     optional_columns=opt_asp,
-                    target_source_ids=target_shard_arr,
+                    target_source_ids=scal_sids_arr,
                 )
-                if asp_t.num_rows == 0:
-                    continue
-                a_sids = asp_t["source_id"].to_numpy(zero_copy_only=False)
-                keep_a = np.isin(a_sids, target_shard_arr)
-                if not np.any(keep_a):
-                    continue
-                n_obs_a = asp_t["phot_g_n_obs"].to_pylist()
-                n_cal_a = asp_t["phot_g_n_cal"].to_pylist()
-                n_unc_a = asp_t["phot_g_n_uncal"].to_pylist()
-                n_out_a = asp_t["phot_g_n_outlier"].to_pylist()
-                p_flg_a = (
-                    asp_t["phot_g_proc_flags"].to_pylist()
-                    if "phot_g_proc_flags" in asp_t.column_names
-                    else [0] * asp_t.num_rows
-                )
-                unrel_a = (
-                    _to_bool_clean(asp_t[unrel_col])
-                    if unrel_col in asp_t.column_names
-                    else np.zeros(asp_t.num_rows, dtype=bool)
-                )
-                for idx_a in np.flatnonzero(keep_a).tolist():
-                    asp_by_sid[a_sids[idx_a].item()] = (
-                        int(n_obs_a[idx_a] or 0),
-                        int(n_cal_a[idx_a] or 0),
-                        int(n_unc_a[idx_a] or 0),
-                        int(n_out_a[idx_a] or 0),
-                        int(p_flg_a[idx_a] or 0),
-                        bool(unrel_a[idx_a]),
+                if asp_t.num_rows > 0:
+                    a_sids = asp_t["source_id"].to_numpy(zero_copy_only=False)
+                    n_obs_a = asp_t["phot_g_n_obs"].to_pylist()
+                    n_cal_a = asp_t["phot_g_n_cal"].to_pylist()
+                    n_unc_a = asp_t["phot_g_n_uncal"].to_pylist()
+                    n_out_a = asp_t["phot_g_n_outlier"].to_pylist()
+                    p_flg_a = (
+                        asp_t["phot_g_proc_flags"].to_pylist()
+                        if "phot_g_proc_flags" in asp_t.column_names
+                        else [0] * asp_t.num_rows
                     )
+                    unrel_a = (
+                        _to_bool_clean(asp_t[unrel_col])
+                        if unrel_col in asp_t.column_names
+                        else np.zeros(asp_t.num_rows, dtype=bool)
+                    )
+                    for idx_a in range(asp_t.num_rows):
+                        shard_asp[a_sids[idx_a].item()] = (
+                            int(n_obs_a[idx_a] or 0),
+                            int(n_cal_a[idx_a] or 0),
+                            int(n_unc_a[idx_a] or 0),
+                            int(n_out_a[idx_a] or 0),
+                            int(p_flg_a[idx_a] or 0),
+                            bool(unrel_a[idx_a]),
+                        )
+                del asp_t
 
             for asf_k in asf_comp:
                 asf_t = active_client.read_key_columns(
                     asf_k,
                     ("source_id", "phot_variable_flag"),
                     optional_columns=("phot_variable_best_class",),
-                    target_source_ids=target_shard_arr,
+                    target_source_ids=scal_sids_arr,
                 )
-                if asf_t.num_rows == 0:
-                    continue
-                f_sids = asf_t["source_id"].to_numpy(zero_copy_only=False)
-                keep_f = np.isin(f_sids, target_shard_arr)
-                if not np.any(keep_f):
-                    continue
-                v_flg = _to_str_clean(asf_t["phot_variable_flag"])
-                v_cls = (
-                    _to_str_clean(asf_t["phot_variable_best_class"])
-                    if "phot_variable_best_class" in asf_t.column_names
-                    else [""] * asf_t.num_rows
-                )
-                for idx_f in np.flatnonzero(keep_f).tolist():
-                    asf_by_sid[f_sids[idx_f].item()] = (v_flg[idx_f], v_cls[idx_f])
+                if asf_t.num_rows > 0:
+                    f_sids = asf_t["source_id"].to_numpy(zero_copy_only=False)
+                    v_flg = _to_str_clean(asf_t["phot_variable_flag"])
+                    v_cls = (
+                        _to_str_clean(asf_t["phot_variable_best_class"])
+                        if "phot_variable_best_class" in asf_t.column_names
+                        else [""] * asf_t.num_rows
+                    )
+                    for idx_f in range(asf_t.num_rows):
+                        shard_asf[f_sids[idx_f].item()] = (v_flg[idx_f], v_cls[idx_f])
+                del asf_t
 
-            b1b_sources_collected.update(
-                sid_x for sid_x in shard_ep_sids if sid_x in asp_by_sid and sid_x in asf_by_sid
+            eligible_sids = sorted(
+                (set(shard_asp.keys()) & set(shard_asf.keys())) - b1b_sources_collected
+            )
+            if not eligible_sids:
+                del shard_asp, shard_asf
+                continue
+            if len(eligible_sids) > rem_total:
+                eligible_sids = eligible_sids[:rem_total]
+            eligible_arr = np.asarray(eligible_sids)
+
+            def _iter_shard_ep_chunks() -> Iterator[dict[str, np.ndarray]]:
+                for ep_k in ep_comp:
+                    for _, _, ep_rg in active_client.iter_row_groups(
+                        ep_k,
+                        (
+                            "source_id",
+                            "transit_id",
+                            "g_obs_time",
+                            "g_flux_error",
+                            "g_n_obs",
+                            "transit_acq_flags",
+                            "transit_proc_flags",
+                        ),
+                        optional_columns=("phot_ccd_proc_flags",),
+                        target_source_ids=eligible_arr,
+                    ):
+                        if ep_rg.num_rows > 0:
+                            yield normalize_epoch_photometry_table(
+                                ep_rg, target_source_ids=eligible_arr
+                            )
+                        del ep_rg
+
+            audited_in_shard = b1b_acc.ingest_shard_epochs_and_finalize_sources(
+                _iter_shard_ep_chunks(),
+                shard_asp,
+                shard_asf,
+            )
+            b1b_sources_collected.update(audited_in_shard)
+            del shard_asp, shard_asf, shard_confirmed_sids
+            gc.collect()
+
+            _log_progress(
+                verbose,
+                "B1b",
+                f"Shard {Path(gs_key).name}: fuentes={len(b1b_sources_collected)}/{min_b1b_sources}, "
+                f"transitos={b1b_acc.proc_acc.n_total}.",
             )
             if len(b1b_sources_collected) >= int(min_b1b_sources):
                 break
 
-        if ep_sid_chunks:
-            all_ep_sid = np.concatenate(ep_sid_chunks)
-            all_ep_time = np.concatenate(ep_time_chunks)
-            all_ep_sig = np.concatenate(ep_sig_chunks)
-            all_ep_nobs = np.concatenate(ep_nobs_chunks)
-            all_ep_acq = np.concatenate(ep_acq_chunks)
-            all_ep_proc = np.concatenate(ep_proc_chunks)
-            all_ep_ccd = np.concatenate(ep_ccd_chunks)
-
-            valid_joined_sids = np.asarray(sorted(b1b_sources_collected))
-            in_joined = np.isin(all_ep_sid, valid_joined_sids)
-            all_ep_sid = all_ep_sid[in_joined]
-            all_ep_time = all_ep_time[in_joined]
-            all_ep_sig = all_ep_sig[in_joined]
-            all_ep_nobs = all_ep_nobs[in_joined]
-            all_ep_acq = all_ep_acq[in_joined]
-            all_ep_proc = all_ep_proc[in_joined]
-            all_ep_ccd = all_ep_ccd[in_joined]
-        else:
-            all_ep_sid = np.empty(0, dtype=np.int64)
-            all_ep_time = np.empty(0, dtype=np.float64)
-            all_ep_sig = np.empty(0, dtype=np.float64)
-            all_ep_nobs = np.empty(0, dtype=np.int64)
-            all_ep_acq = np.empty(0, dtype=np.int64)
-            all_ep_proc = np.empty(0, dtype=np.int64)
-            all_ep_ccd = np.empty(0, dtype=np.int64)
-
-        hard_invalid = (
-            (all_ep_nobs <= 0)
-            | (~np.isfinite(all_ep_time))
-            | (~np.isfinite(all_ep_sig))
-            | (all_ep_sig <= 0.0)
-        )
-
-        is_var_tr = np.zeros(all_ep_sid.size, dtype=bool)
-        is_const_tr = np.zeros(all_ep_sid.size, dtype=bool)
-        is_ecl_tr = np.zeros(all_ep_sid.size, dtype=bool)
-
-        for idx_t, sid_item in enumerate(all_ep_sid.tolist()):
-            vflag, vclass = asf_by_sid.get(sid_item, ("", ""))
-            vf_up = vflag.upper()
-            vc_up = vclass.upper()
-            if "VAR" in vf_up and "NOT" not in vf_up:
-                is_var_tr[idx_t] = True
-            else:
-                is_const_tr[idx_t] = True
-            if "ECL" in vc_up:
-                is_ecl_tr[idx_t] = True
-
-        proc_audit = _audit_bitmask_column(
-            all_ep_proc, hard_invalid, is_const_tr, is_var_tr, is_ecl_tr
-        )
-        acq_audit = _audit_bitmask_column(
-            all_ep_acq, hard_invalid, is_const_tr, is_var_tr, is_ecl_tr
-        )
-        ccd_audit = _audit_bitmask_column(
-            all_ep_ccd, hard_invalid, is_const_tr, is_var_tr, is_ecl_tr
-        )
-
-        # Reconciliacion contable por fuente frente a AllSourcePhotometry
-        sum_gnobs_by_sid: dict[Any, int] = {}
-        n_val_tr_by_sid: dict[Any, int] = {}
-        for sid_item, gn_val, inv_val in zip(
-            all_ep_sid.tolist(),
-            all_ep_nobs.tolist(),
-            hard_invalid.tolist(),
-        ):
-            sum_gnobs_by_sid[sid_item] = sum_gnobs_by_sid.get(sid_item, 0) + max(0, int(gn_val))
-            if not inv_val:
-                n_val_tr_by_sid[sid_item] = n_val_tr_by_sid.get(sid_item, 0) + 1
-            else:
-                n_val_tr_by_sid.setdefault(sid_item, 0)
-
-        diff_sum_vs_nobs: list[int] = []
-        diff_ntr_vs_nobs: list[int] = []
-        diff_nobs_vs_cal_uncal: list[int] = []
-        diff_nobs_vs_cal_uncal_out: list[int] = []
-
-        for sid_item in sorted(b1b_sources_collected):
-            p_nobs, p_ncal, p_nunc, p_nout, _, _ = asp_by_sid[sid_item]
-            diff_sum_vs_nobs.append(abs(sum_gnobs_by_sid.get(sid_item, 0) - p_nobs))
-            diff_ntr_vs_nobs.append(abs(n_val_tr_by_sid.get(sid_item, 0) - p_nobs))
-            diff_nobs_vs_cal_uncal.append(abs(p_nobs - (p_ncal + p_nunc)))
-            diff_nobs_vs_cal_uncal_out.append(abs(p_nobs - (p_ncal + p_nunc + p_nout)))
-
-        def _acct_stats(diffs_list: list[int]) -> dict[str, Any]:
-            if not diffs_list:
-                return {"n_sources": 0, "exact_match_fraction": 0.0, "median_abs_diff": None}
-            arr_d = np.asarray(diffs_list, dtype=np.float64)
-            return {
-                "n_sources": int(arr_d.size),
-                "exact_match_fraction": float(np.mean(arr_d == 0.0)),
-                "median_abs_diff": float(np.median(arr_d)),
-                "max_abs_diff": float(np.max(arr_d)),
-            }
-
-        accounting = {
-            "sum_g_n_obs_vs_phot_g_n_obs": _acct_stats(diff_sum_vs_nobs),
-            "n_valid_transits_vs_phot_g_n_obs": _acct_stats(diff_ntr_vs_nobs),
-            "phot_g_n_obs_vs_cal_plus_uncal": _acct_stats(diff_nobs_vs_cal_uncal),
-            "phot_g_n_obs_vs_cal_uncal_outlier": _acct_stats(diff_nobs_vs_cal_uncal_out),
-        }
+        proc_audit = b1b_acc.proc_acc.finalize()
+        acq_audit = b1b_acc.acq_acc.finalize()
+        ccd_audit = b1b_acc.ccd_acc.finalize()
+        accounting = b1b_acc.accounting_summary()
 
         # Proponer PhotometryRejectionRule preliminar SIN congelar automaticamente
         cand_proc_mask = 0
@@ -1314,7 +1954,11 @@ def run_scal_b1_validation(
             is_var_enriched = (enr_v is not None and enr_v >= 3.0) or (
                 enr_e is not None and enr_e >= 3.0
             )
-            if row_p["n_active"] >= 5 and is_var_enriched and row_p["frac_hard_invalid_when_active"] < 0.50:
+            if (
+                row_p["n_active"] >= 5
+                and is_var_enriched
+                and row_p["frac_hard_invalid_when_active"] < 0.50
+            ):
                 excl_var_proc.append(int(row_p["bit"]))
             elif (
                 row_p["n_active"] >= 5
@@ -1331,7 +1975,11 @@ def run_scal_b1_validation(
             is_var_enriched = (enr_v is not None and enr_v >= 3.0) or (
                 enr_e is not None and enr_e >= 3.0
             )
-            if row_a["n_active"] >= 5 and is_var_enriched and row_a["frac_hard_invalid_when_active"] < 0.50:
+            if (
+                row_a["n_active"] >= 5
+                and is_var_enriched
+                and row_a["frac_hard_invalid_when_active"] < 0.50
+            ):
                 excl_var_acq.append(int(row_a["bit"]))
             elif (
                 row_a["n_active"] >= 5
@@ -1363,9 +2011,9 @@ def run_scal_b1_validation(
             "is_synthetic": bool(is_synthetic),
             "b1a_passed": b1a_passed,
             "b1a_metrics": {
-                "n_golden_scal_sources_found": len(golden_sources_seen),
-                "n_joined_sources": len(joined_sids),
-                "n_joined_transits": int(g_time_arr.size),
+                "n_golden_scal_sources_found": golden_sources_count,
+                "n_joined_sources": n_joined_sources,
+                "n_joined_transits": n_joined_transits,
                 "min_b1a_sources_required": int(min_b1a_sources),
                 "match_rate": match_rate,
                 "scan_law_ne_convention": ne_report,
@@ -1378,11 +2026,11 @@ def run_scal_b1_validation(
             "b1b_audit_complete": b1b_audit_complete,
             "b1b_metrics": {
                 "n_scal_sources_audited": len(b1b_sources_collected),
-                "n_transits_audited": int(all_ep_sid.size),
-                "n_hard_invalid_transits": int(np.sum(hard_invalid)),
-                "n_constant_transits": int(np.sum(is_const_tr)),
-                "n_variable_transits": int(np.sum(is_var_tr)),
-                "n_eclipsing_transits": int(np.sum(is_ecl_tr)),
+                "n_transits_audited": b1b_acc.proc_acc.n_total,
+                "n_hard_invalid_transits": b1b_acc.proc_acc.n_hard_invalid,
+                "n_constant_transits": b1b_acc.proc_acc.n_const,
+                "n_variable_transits": b1b_acc.proc_acc.n_var,
+                "n_eclipsing_transits": b1b_acc.proc_acc.n_ecl,
                 "min_b1b_sources_required": int(min_b1b_sources),
                 "voparquet_xml_descriptions": xml_descriptions,
                 "accounting_reconciliation": accounting,
@@ -1403,6 +2051,13 @@ def run_scal_b1_validation(
         out_path.write_text(
             json.dumps(report, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
+        )
+        _log_progress(
+            verbose,
+            "B1-done",
+            f"Reporte escrito en {out_path} (b1a_passed={b1a_passed}, "
+            f"b1b_audit_complete={b1b_audit_complete}, "
+            f"downloaded={active_client.total_bytes_downloaded / (1024.0 * 1024.0):.2f} MB).",
         )
         return report
     finally:
@@ -1545,6 +2200,7 @@ def run_sdev_pretest_s0(
     external_partition_records: Sequence[PartitionRecord] = (),
     constants: C1Constants = C1Constants(),
     is_synthetic: bool = False,
+    verbose: bool = True,
 ) -> dict[str, Any]:
     """Ejecuta Etapa B2 (Pre-prueba S0 sin flujos) en `S_dev` tras verificar la compuerta B1."""
     if max_physical_pairs < 1:
@@ -1588,22 +2244,42 @@ def run_sdev_pretest_s0(
             use_tess_point=use_tess_point,
             require_tess_point=False,
         )
+        _log_progress(
+            verbose,
+            "S_dev-init",
+            f"Compuerta B1 verificada; filtro S_dev activo (active_tess_point={sdev_filter.active_tess_point}).",
+        )
+
         scan_cache_file = resolved_cache / "commanded_scan_law_index.npz"
         scan_law_index, _ = load_or_build_scan_law(
             active_client,
             cache_path=scan_cache_file,
             verify_ne=False,
         )
+        _log_progress(
+            verbose,
+            "ScanLaw",
+            f"ScanLaw cargada para S_dev (N_fov1={scan_law_index.bjd_fov1.size}, "
+            f"dtype={scan_law_index.ra_fov1_deg.dtype}).",
+        )
 
         max_sep_rad = np.deg2rad(constants.scan_mask_max_sep_arcsec / 3600.0)
         max_chord = float(2.0 * np.sin(0.5 * max_sep_rad))
+        corridor_pad_deg = (constants.scan_mask_max_sep_arcsec + 0.5) / 3600.0
 
-        # 2. Seleccion de pares reales [0.80", 2.5"] en S_dev con cKDTree 3D
+        # 2. Seleccion de pares reales [0.80", 2.5"] en S_dev:
+        #    corredor ecliptico vectorizado -> cKDTree 3D -> tess-point SOLO en candidatos unicos
         physical_pairs: list[dict[str, Any]] = []
         seen_phys_keys: set[tuple[str, str]] = set()
         partition_records_by_sid: dict[str, PartitionRecord] = {}
         n_low_b_found = 0
         n_high_b_found = 0
+        sdev_gs_regions = active_client.list_product_regions(GAIA_SOURCE_PREFIX)
+        per_shard_pair_cap = (
+            max(25, int(max_physical_pairs) // 10)
+            if (not is_synthetic and len(sdev_gs_regions) >= 2)
+            else int(max_physical_pairs)
+        )
 
         s0_ep_cols = (
             "source_id",
@@ -1634,6 +2310,7 @@ def run_sdev_pretest_s0(
                 optional_columns=opt_gs,
             )
             if gs_tbl.num_rows < 2:
+                del gs_tbl
                 continue
 
             raw_sid = gs_tbl["source_id"].to_numpy(zero_copy_only=False)
@@ -1651,10 +2328,14 @@ def run_sdev_pretest_s0(
                 if "phot_g_n_obs" in gs_tbl.column_names
                 else np.full(gs_tbl.num_rows, 20.0, dtype=np.float64)
             )
+            del gs_tbl
 
+            # 1) Pre-filtro vectorizado del corredor ecliptico S_dev (con margen de 3" para extra_neighbors)
+            padded_corr = sdev_filter.corridor_mask(
+                ra_all, dec_all, padding_deg=corridor_pad_deg
+            )
             valid_cat = (
-                np.isfinite(ra_all)
-                & np.isfinite(dec_all)
+                padded_corr
                 & np.isfinite(gmag_all)
                 & np.isfinite(gflux_all)
                 & (gflux_all > 0.0)
@@ -1670,23 +2351,28 @@ def run_sdev_pretest_s0(
             dec_v = dec_all[valid_cat]
             gmag_v = gmag_all[valid_cat]
             gflux_v = gflux_all[valid_cat]
-
-            in_sdev_v, sec_ref_v = sdev_filter.filter_points(ra_v, dec_v)
-            if int(np.sum(in_sdev_v)) < 2:
+            strict_corr_v = sdev_filter.corridor_mask(ra_v, dec_v, padding_deg=0.0)
+            if int(np.sum(strict_corr_v)) < 2:
                 continue
 
+            # 2) cKDTree 3D sobre las fuentes del corredor antes de invocar tess-point
             xyz_v = _unit_vectors_3d(ra_v, dec_v)
             tree = cKDTree(xyz_v)
             cand_pairs = tree.query_pairs(r=max_chord * (1.0 + 1e-6), output_type="ndarray")
             if cand_pairs.size == 0:
                 continue
 
-            gal_b_v = icrs_to_galactic_lat_deg(ra_v, dec_v)
-            shard_selected_sids: list[Any] = []
-            shard_phys_entries: list[dict[str, Any]] = []
+            pre_pairs: list[tuple[int, int, float]] = []
+            involved_indices_set: set[int] = set()
+            balls_by_idx: dict[int, list[int]] = {}
 
             for i_a, i_b in cand_pairs.tolist():
-                if not (in_sdev_v[i_a] and in_sdev_v[i_b]):
+                if not (strict_corr_v[i_a] and strict_corr_v[i_b]):
+                    continue
+                if (
+                    abs(float(gmag_v[i_a]) - float(gmag_v[i_b]))
+                    > constants.scan_mask_neighbor_delta_g_max
+                ):
                     continue
                 sep_ab_arr, _ = compute_pair_sep_and_pa_rad(
                     ra_v[i_a], dec_v[i_a], ra_v[i_b], dec_v[i_b]
@@ -1698,11 +2384,45 @@ def run_sdev_pretest_s0(
                     <= constants.scan_mask_max_sep_arcsec
                 ):
                     continue
-                if abs(float(gmag_v[i_a]) - float(gmag_v[i_b])) > constants.scan_mask_neighbor_delta_g_max:
+                pre_pairs.append((int(i_a), int(i_b), sep_ab))
+                for idx_p in (int(i_a), int(i_b)):
+                    involved_indices_set.add(idx_p)
+                    if idx_p not in balls_by_idx:
+                        ball_p = tree.query_ball_point(
+                            xyz_v[idx_p], r=max_chord * (1.0 + 1e-6)
+                        )
+                        balls_by_idx[idx_p] = ball_p
+                        involved_indices_set.update(int(m) for m in ball_p)
+
+            if not pre_pairs:
+                continue
+
+            # 3) Ejecutar tess-point UNICAMENTE sobre las estrellas unicas involucradas
+            uniq_inv = np.asarray(sorted(involved_indices_set), dtype=np.int64)
+            in_sdev_sub, sec_ref_sub = sdev_filter.filter_points(
+                ra_v[uniq_inv], dec_v[uniq_inv]
+            )
+            in_sdev_v = np.zeros(ra_v.size, dtype=bool)
+            sec_ref_v = np.zeros(ra_v.size, dtype=np.int64)
+            in_sdev_v[uniq_inv] = in_sdev_sub
+            sec_ref_v[uniq_inv] = sec_ref_sub
+
+            gal_b_v = np.zeros(ra_v.size, dtype=np.float64)
+            gal_b_v[uniq_inv] = icrs_to_galactic_lat_deg(ra_v[uniq_inv], dec_v[uniq_inv])
+
+            shard_selected_sids: list[Any] = []
+            shard_phys_entries: list[dict[str, Any]] = []
+
+            for i_a, i_b, sep_ab in pre_pairs:
+                if len(shard_phys_entries) >= per_shard_pair_cap:
+                    break
+                if not (in_sdev_v[i_a] and in_sdev_v[i_b]):
                     continue
 
-                # Ordenar componente mas brillante vs mas debil
-                if (float(gmag_v[i_a]), str(sid_v[i_a])) <= (float(gmag_v[i_b]), str(sid_v[i_b])):
+                if (float(gmag_v[i_a]), str(sid_v[i_a])) <= (
+                    float(gmag_v[i_b]),
+                    str(sid_v[i_b]),
+                ):
                     idx_br, idx_fa = int(i_a), int(i_b)
                 else:
                     idx_br, idx_fa = int(i_b), int(i_a)
@@ -1717,18 +2437,18 @@ def run_sdev_pretest_s0(
                 is_low_b = abs(b_pair) < 10.0
                 is_high_b = abs(b_pair) >= 20.0
 
-                # Si ya alcanzamos max_physical_pairs, solo aceptar si falta cubrir un estrato |b|
                 if len(physical_pairs) + len(shard_phys_entries) >= int(max_physical_pairs):
                     need_low = (not is_synthetic) and (n_low_b_found < int(min_low_b_pairs))
                     need_high = (not is_synthetic) and (n_high_b_found < int(min_high_b_pairs))
                     if not ((need_low and is_low_b) or (need_high and is_high_b)):
                         continue
 
-                # Recolectar terceras vecinas a < 2.5" para ambos componentes
-                nb_indices_br = tree.query_ball_point(xyz_v[idx_br], r=max_chord * (1.0 + 1e-6))
-                nb_indices_fa = tree.query_ball_point(xyz_v[idx_fa], r=max_chord * (1.0 + 1e-6))
+                nb_indices_br = balls_by_idx[idx_br]
+                nb_indices_fa = balls_by_idx[idx_fa]
 
-                def _build_extra_nbs(idx_self: int, idx_partner: int, ball: list[int]) -> tuple[GaiaNeighbor, ...]:
+                def _build_extra_nbs(
+                    idx_self: int, idx_partner: int, ball: list[int]
+                ) -> tuple[GaiaNeighbor, ...]:
                     extras: list[GaiaNeighbor] = []
                     for idx_m in ball:
                         if idx_m == idx_self or idx_m == idx_partner:
@@ -1772,10 +2492,6 @@ def run_sdev_pretest_s0(
                 )
 
                 seen_phys_keys.add(phys_key)
-                if is_low_b:
-                    n_low_b_found += 1
-                elif is_high_b:
-                    n_high_b_found += 1
 
                 partition_records_by_sid[sid_br_str] = PartitionRecord(
                     partition="S_dev",
@@ -1833,28 +2549,32 @@ def run_sdev_pretest_s0(
             if not shard_phys_entries:
                 continue
 
-            # Leer EpochPhotometry (whitelist sin flujos) para las estrellas seleccionadas en este shard
             ep_comp = active_client.find_companion_keys(EPOCH_PHOTOMETRY_PREFIX, gs_key)
             target_ep_sids = np.asarray(sorted(set(shard_selected_sids)))
             ep_by_sid: dict[Any, dict[str, np.ndarray]] = {}
             for ep_k in ep_comp:
-                ep_t = active_client.read_key_columns(
+                for _, _, ep_rg in active_client.iter_row_groups(
                     ep_k,
                     s0_ep_cols,
                     target_source_ids=target_ep_sids,
-                )
-                norm_e = normalize_epoch_photometry_table(ep_t, target_source_ids=target_ep_sids)
-                if norm_e["source_id"].size == 0:
-                    continue
-                for s_unique in np.unique(norm_e["source_id"]).tolist():
-                    m_s = norm_e["source_id"] == s_unique
-                    prev = ep_by_sid.get(s_unique)
-                    if prev is None:
-                        ep_by_sid[s_unique] = {k: v[m_s] for k, v in norm_e.items()}
-                    else:
-                        ep_by_sid[s_unique] = {
-                            k: np.concatenate((prev[k], v[m_s])) for k, v in norm_e.items()
-                        }
+                ):
+                    if ep_rg.num_rows == 0:
+                        del ep_rg
+                        continue
+                    norm_e = normalize_epoch_photometry_table(
+                        ep_rg, target_source_ids=target_ep_sids
+                    )
+                    for s_unique in np.unique(norm_e["source_id"]).tolist():
+                        m_s = norm_e["source_id"] == s_unique
+                        prev = ep_by_sid.get(s_unique)
+                        if prev is None:
+                            ep_by_sid[s_unique] = {k: v[m_s] for k, v in norm_e.items()}
+                        else:
+                            ep_by_sid[s_unique] = {
+                                k: np.concatenate((prev[k], v[m_s]))
+                                for k, v in norm_e.items()
+                            }
+                    del norm_e, ep_rg
 
             for entry in shard_phys_entries:
                 if (
@@ -1864,6 +2584,19 @@ def run_sdev_pretest_s0(
                     entry["brighter"]["epochs"] = ep_by_sid[entry["brighter"]["raw_sid"]]
                     entry["fainter"]["epochs"] = ep_by_sid[entry["fainter"]["raw_sid"]]
                     physical_pairs.append(entry)
+                    b_conf = abs(float(entry["brighter"]["galactic_b_deg"]))
+                    if b_conf < 10.0:
+                        n_low_b_found += 1
+                    elif b_conf >= 20.0:
+                        n_high_b_found += 1
+
+            _log_progress(
+                verbose,
+                "S_dev",
+                f"Shard {Path(gs_key).name}: pares={len(physical_pairs)}/{max_physical_pairs} "
+                f"(|b|<10: {n_low_b_found}, |b|>=20: {n_high_b_found}, "
+                f"tess_point_unique={uniq_inv.size}).",
+            )
 
             strata_ok = is_synthetic or (
                 n_low_b_found >= int(min_low_b_pairs)
@@ -1877,7 +2610,6 @@ def run_sdev_pretest_s0(
                 "No se encontraron pares validos en [0.80\", 2.5\"] con series de epocas en S_dev."
             )
 
-        # Verificar disjuncion espacial estricta (>= 180")
         validate_partition_disjointness(
             [*partition_records_by_sid.values(), *external_partition_records],
             guard_radius_arcsec=manifest.guard_radius_arcsec,
@@ -1925,8 +2657,6 @@ def run_sdev_pretest_s0(
                     apply_parallel_transport=True,
                 )
 
-                # Reemplazar tiempos NaN ya marcados con rej_phot=True por un escalar finito
-                # para que gaia_tcb_to_btjd conserve n_total sin fallar en filas rechazadas
                 t_tcb_safe = np.where(np.isfinite(g_obs_time), g_obs_time, 0.0)
                 t_btjd_diag = np.asarray(gaia_tcb_to_btjd(t_tcb_safe), dtype=np.float64)
 
@@ -2157,6 +2887,13 @@ def run_sdev_pretest_s0(
         summary_json_path.write_text(
             json.dumps(summary_payload, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
+        )
+        _log_progress(
+            verbose,
+            "S_dev-done",
+            f"Resumen S0 escrito en {summary_json_path} "
+            f"(pares={len(physical_pairs)}, frac_1sec={global_s0.frac_pass_1sec:.4f}, "
+            f"frac_multisec={global_s0.frac_pass_multisec:.4f}).",
         )
         return summary_payload
     finally:
