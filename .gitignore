@@ -14,7 +14,7 @@ build/
 
 # Datos pesados y artefactos locales
 datos_pesados/
-data/
+/data/
 *.fits
 *.fits.gz
 *.parquet
