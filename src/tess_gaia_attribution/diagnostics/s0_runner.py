@@ -473,6 +473,39 @@ def _probe_region_sample_radec(
             rf.close()
 
 
+def _hpx12_to_adaptive_key(h12: int) -> str:
+    """Codifica un indice HEALPix NESTED nside=4096 como str(face) + 12 digitos base 4."""
+    face = int(h12) >> 24
+    rem = int(h12) & ((1 << 24) - 1)
+    qdigits = "".join(str((rem >> (2 * (11 - k))) & 3) for k in range(12))
+    return f"{face}{qdigits}"
+
+
+def _spread_order_adaptive(items: list[tuple[bool, int, str, str]]) -> list[str]:
+    """Ordena regiones no ambiguas primero con dispersion diadica determinista, luego ambiguas."""
+    unambig = sorted([it for it in items if not it[0]], key=lambda x: x[2])
+    ambig = sorted([it for it in items if it[0]], key=lambda x: (-x[1], x[2]))
+    strong = [it for it in unambig if it[1] >= 2]
+    weak = [it for it in unambig if it[1] < 2]
+
+    def _van_der_corput_spread(seq: list[tuple[bool, int, str, str]]) -> list[str]:
+        n = len(seq)
+        if n <= 2:
+            return [x[3] for x in seq]
+        order: list[int] = []
+        seen_i: set[int] = set()
+        step = max(1, n // 2)
+        while len(order) < n:
+            for idx in range(0, n, step):
+                if idx not in seen_i:
+                    seen_i.add(idx)
+                    order.append(idx)
+            step = 1 if step <= 1 else step // 2
+        return [seq[idx][3] for idx in order]
+
+    return _van_der_corput_spread(strong) + _van_der_corput_spread(weak) + [x[3] for x in ambig]
+
+
 def _partition_regions_by_strata(
     client: GaiaDR4VOParquetClient,
     product_prefix: str,
@@ -480,18 +513,20 @@ def _partition_regions_by_strata(
     *,
     stratify_by: str,
 ) -> tuple[list[str], list[str], list[str]]:
-    """Clasifica regiones `region=RRR/` que intersectan la particion en `(estrato_A, estrato_B, otros)`."""
+    """Clasifica regiones `region=<token>/` que intersectan silicio real en (estrato_A, estrato_B, otros)."""
     regions = client.list_product_regions(product_prefix)
     if not regions:
         return [], [], []
 
+    reg_by_token: dict[str, str] = {}
     reg_by_id: dict[int, str] = {}
     for r_pref in regions:
         tok = r_pref.rstrip("/").rsplit("region=", 1)[-1]
         if tok.isdigit():
+            reg_by_token[tok] = r_pref
             reg_by_id[int(tok)] = r_pref
 
-    # Caso 1: conjunto pequeno/parcial de regiones (p. ej. espejo local o pruebas sinteticas)
+    # Caso 1: conjunto pequeno/parcial (espejo local o pruebas sinteticas)
     is_full_healpix = any(len(reg_by_id) == 12 * (4 ** order) for order in range(0, 7))
     if not is_full_healpix and len(regions) <= 32:
         bucket_a_small: list[str] = []
@@ -522,9 +557,91 @@ def _partition_regions_by_strata(
                 bucket_a_small.append(r_pref)
         return bucket_a_small, bucket_b_small, bucket_other_small
 
-    if not reg_by_id:
+    if not reg_by_token:
         return list(regions), [], []
 
+    # Caso 2: quadtree adaptativo HEALPix (Gaia DR4 real: tokens numericos de longitud variable)
+    token_lengths = sorted({len(t) for t in reg_by_token})
+    is_adaptive_quadtree = (not is_full_healpix) and len(reg_by_token) > 32 and len(token_lengths) > 1
+
+    if is_adaptive_quadtree:
+        unambig_tokens = sorted(t for t in reg_by_token if t[0] in "023456789")
+        if unambig_tokens:
+            probe_tok = unambig_tokens[len(unambig_tokens) // 2]
+            ra_p, dec_p = _probe_region_sample_radec(client, reg_by_token[probe_tok])
+            if ra_p.size > 0:
+                hpx_p = healpix_ang2pix_nest(4096, ra_p, dec_p)
+                if not any(
+                    _hpx12_to_adaptive_key(int(h)).startswith(probe_tok)
+                    for h in hpx_p.tolist()
+                ):
+                    return list(regions), [], []
+
+        part = silicon_filter.partition
+        if part == "S_cal":
+            lons = np.linspace(2.0, 118.0, 72, dtype=np.float64)
+        elif part == "S_dev":
+            lons = np.linspace(122.0, 238.0, 72, dtype=np.float64)
+        else:
+            lons = np.linspace(242.0, 358.0, 72, dtype=np.float64)
+        lats = np.linspace(-87.5, 87.5, 64, dtype=np.float64)
+        lon_g, lat_g = np.meshgrid(lons, lats)
+        ra_grid, dec_grid = _ecliptic_to_icrs_deg(lon_g.ravel(), lat_g.ravel())
+
+        in_mask, _ = silicon_filter.filter_points(ra_grid, dec_grid)
+        if not np.any(in_mask):
+            return list(regions), [], []
+
+        ra_in = ra_grid[in_mask]
+        dec_in = dec_grid[in_mask]
+        gal_b_in = np.abs(icrs_to_galactic_lat_deg(ra_in, dec_in))
+        hpx12_in = healpix_ang2pix_nest(4096, ra_in, dec_in)
+        keys_in = [_hpx12_to_adaptive_key(int(h)) for h in hpx12_in.tolist()]
+
+        hits_by_prefix: dict[str, list[int]] = {}
+        for i_pt, k_str in enumerate(keys_in):
+            for length in token_lengths:
+                if len(k_str) >= length:
+                    hits_by_prefix.setdefault(k_str[:length], []).append(i_pt)
+
+        raw_a: list[tuple[bool, int, str, str]] = []
+        raw_b: list[tuple[bool, int, str, str]] = []
+        raw_other: list[tuple[bool, int, str, str]] = []
+
+        for tok, r_pref in reg_by_token.items():
+            idxs = hits_by_prefix.get(tok)
+            if not idxs:
+                continue
+            is_ambig = tok.startswith(("10", "11"))
+            if stratify_by == "high_dec":
+                n_hi = int(np.sum(np.abs(dec_in[idxs]) > 60.0))
+                n_lo = len(idxs) - n_hi
+                if n_hi > 0 and n_hi >= n_lo:
+                    raw_a.append((is_ambig, n_hi, tok, r_pref))
+                else:
+                    raw_b.append((is_ambig, n_lo, tok, r_pref))
+            elif stratify_by == "galactic_b":
+                b_sub = gal_b_in[idxs]
+                n_low = int(np.sum(b_sub < 10.0))
+                n_high = int(np.sum(b_sub >= 20.0))
+                if n_low > 0 and n_low >= n_high:
+                    raw_a.append((is_ambig, n_low, tok, r_pref))
+                elif n_high > 0:
+                    raw_b.append((is_ambig, n_high, tok, r_pref))
+                else:
+                    raw_other.append((is_ambig, len(idxs), tok, r_pref))
+            else:
+                raw_a.append((is_ambig, len(idxs), tok, r_pref))
+
+        if raw_a or raw_b or raw_other:
+            return (
+                _spread_order_adaptive(raw_a),
+                _spread_order_adaptive(raw_b),
+                _spread_order_adaptive(raw_other),
+            )
+        return list(regions), [], []
+
+    # Caso 3: malla HEALPix fija (12 * 4^order)
     detected_nside: int | None = None
     for order in range(0, 7):
         if len(reg_by_id) == 12 * (4 ** order):
@@ -539,7 +656,6 @@ def _partition_regions_by_strata(
     if detected_nside is None:
         return list(regions), [], []
 
-    # Sondear 1 region en GaiaSource para confirmar numeracion HEALPix NESTED
     probe_id = sorted(reg_by_id.keys())[len(reg_by_id) // 2]
     probe_pref = f"{GAIA_SOURCE_PREFIX}region={probe_id:03d}/"
     ra_p, dec_p = _probe_region_sample_radec(client, probe_pref)
@@ -561,7 +677,6 @@ def _partition_regions_by_strata(
     lon_g, lat_g = np.meshgrid(lons, lats)
     ra_grid, dec_grid = _ecliptic_to_icrs_deg(lon_g.ravel(), lat_g.ravel())
 
-    # Verificar huella real de silicio en malla compacta (1800 pts) para omitir regiones vacias
     in_mask, _ = silicon_filter.filter_points(ra_grid, dec_grid)
     if not np.any(in_mask):
         return list(regions), [], []
@@ -1108,10 +1223,10 @@ class B1bStreamingAccumulator:
 
             for i_t, sid_item in enumerate(sub_sid.tolist()):
                 vflag, vclass = asf_by_sid[sid_item]
-                vf_up = vflag.upper()
-                if "VAR" in vf_up and "NOT" not in vf_up:
+                vf_up = vflag.strip().upper()
+                if vf_up == "VARIABLE":
                     is_var[i_t] = True
-                else:
+                elif vf_up in ("NON_VARIABLE", "CONSTANT"):
                     is_const[i_t] = True
                 if "ECL" in vclass.upper():
                     is_ecl[i_t] = True
@@ -2280,6 +2395,16 @@ def run_sdev_pretest_s0(
             if (not is_synthetic and len(sdev_gs_regions) >= 2)
             else int(max_physical_pairs)
         )
+        low_b_cap = (
+            max(int(min_low_b_pairs), int(max_physical_pairs) // 2)
+            if not is_synthetic
+            else int(max_physical_pairs)
+        )
+        high_b_cap = (
+            max(int(min_high_b_pairs), int(max_physical_pairs) - low_b_cap)
+            if not is_synthetic
+            else int(max_physical_pairs)
+        )
 
         s0_ep_cols = (
             "source_id",
@@ -2291,12 +2416,54 @@ def run_sdev_pretest_s0(
             "transit_proc_flags",
         )
 
-        for gs_key in _iter_partition_shard_keys(
+        sdev_strata_a, sdev_strata_b, sdev_strata_other = _partition_regions_by_strata(
             active_client,
             GAIA_SOURCE_PREFIX,
             sdev_filter,
             stratify_by="galactic_b",
-        ):
+        )
+        if verbose:
+            sa_ex = [r.rstrip("/").rsplit("region=", 1)[-1] for r in sdev_strata_a[:5]]
+            sb_ex = [r.rstrip("/").rsplit("region=", 1)[-1] for r in sdev_strata_b[:5]]
+            _log_progress(
+                True,
+                "Regions",
+                f"S_dev (galactic_b): estrato_A(|b|<10)={len(sdev_strata_a)} ej={sa_ex}, "
+                f"estrato_B(|b|>=20)={len(sdev_strata_b)} ej={sb_ex}, "
+                f"otros={len(sdev_strata_other)}.",
+            )
+
+        def _iter_sdev_balanced_keys() -> Iterator[str]:
+            if not sdev_strata_a and not sdev_strata_b and not sdev_strata_other:
+                for k in active_client.list_parquet_keys(GAIA_SOURCE_PREFIX):
+                    yield k
+                return
+            it_a = _lazy_region_shard_keys(active_client, sdev_strata_a)
+            it_b = _lazy_region_shard_keys(active_client, sdev_strata_b)
+            a_alive = len(sdev_strata_a) > 0
+            b_alive = len(sdev_strata_b) > 0
+            while a_alive or b_alive:
+                progressed = False
+                if a_alive and (is_synthetic or n_low_b_found < low_b_cap):
+                    nxt_a = next(it_a, None)
+                    if nxt_a is None:
+                        a_alive = False
+                    else:
+                        progressed = True
+                        yield nxt_a
+                if b_alive and (is_synthetic or n_high_b_found < high_b_cap):
+                    nxt_b = next(it_b, None)
+                    if nxt_b is None:
+                        b_alive = False
+                    else:
+                        progressed = True
+                        yield nxt_b
+                if not progressed:
+                    break
+            for k_o in _lazy_region_shard_keys(active_client, sdev_strata_other):
+                yield k_o
+
+        for gs_key in _iter_sdev_balanced_keys():
             gs_names, _ = active_client.inspect_schema_and_xml(gs_key)
             unrel_col = (
                 "unreliable_g_photometry"
@@ -2362,10 +2529,9 @@ def run_sdev_pretest_s0(
             if cand_pairs.size == 0:
                 continue
 
+            gal_b_pre = icrs_to_galactic_lat_deg(ra_v, dec_v)
             pre_pairs: list[tuple[int, int, float]] = []
-            involved_indices_set: set[int] = set()
-            balls_by_idx: dict[int, list[int]] = {}
-
+            skipped_full_stratum = 0
             for i_a, i_b in cand_pairs.tolist():
                 if not (strict_corr_v[i_a] and strict_corr_v[i_b]):
                     continue
@@ -2374,6 +2540,22 @@ def run_sdev_pretest_s0(
                     > constants.scan_mask_neighbor_delta_g_max
                 ):
                     continue
+                if not is_synthetic:
+                    idx_br_p = (
+                        i_a
+                        if (float(gmag_v[i_a]), str(sid_v[i_a])) <= (float(gmag_v[i_b]), str(sid_v[i_b]))
+                        else i_b
+                    )
+                    abs_b_p = abs(float(gal_b_pre[idx_br_p]))
+                    if abs_b_p < 10.0 and n_low_b_found >= low_b_cap:
+                        skipped_full_stratum += 1
+                        continue
+                    if abs_b_p >= 20.0 and n_high_b_found >= high_b_cap:
+                        skipped_full_stratum += 1
+                        continue
+                    if 10.0 <= abs_b_p < 20.0 and len(physical_pairs) >= int(max_physical_pairs):
+                        skipped_full_stratum += 1
+                        continue
                 sep_ab_arr, _ = compute_pair_sep_and_pa_rad(
                     ra_v[i_a], dec_v[i_a], ra_v[i_b], dec_v[i_b]
                 )
@@ -2385,168 +2567,202 @@ def run_sdev_pretest_s0(
                 ):
                     continue
                 pre_pairs.append((int(i_a), int(i_b), sep_ab))
-                for idx_p in (int(i_a), int(i_b)):
-                    involved_indices_set.add(idx_p)
-                    if idx_p not in balls_by_idx:
-                        ball_p = tree.query_ball_point(
-                            xyz_v[idx_p], r=max_chord * (1.0 + 1e-6)
-                        )
-                        balls_by_idx[idx_p] = ball_p
-                        involved_indices_set.update(int(m) for m in ball_p)
 
             if not pre_pairs:
+                _log_progress(
+                    verbose,
+                    "S_dev",
+                    f"Shard {Path(gs_key).name}: 0 pre_pairs (omitidos_por_estrato={skipped_full_stratum}).",
+                )
                 continue
 
-            # 3) Ejecutar tess-point UNICAMENTE sobre las estrellas unicas involucradas
-            uniq_inv = np.asarray(sorted(involved_indices_set), dtype=np.int64)
-            in_sdev_sub, sec_ref_sub = sdev_filter.filter_points(
-                ra_v[uniq_inv], dec_v[uniq_inv]
-            )
+            # 3) Validar tess-point en lotes acotados de pre_pairs hasta cubrir per_shard_pair_cap
+            tp_checked = np.zeros(ra_v.size, dtype=bool)
             in_sdev_v = np.zeros(ra_v.size, dtype=bool)
             sec_ref_v = np.zeros(ra_v.size, dtype=np.int64)
-            in_sdev_v[uniq_inv] = in_sdev_sub
-            sec_ref_v[uniq_inv] = sec_ref_sub
-
             gal_b_v = np.zeros(ra_v.size, dtype=np.float64)
-            gal_b_v[uniq_inv] = icrs_to_galactic_lat_deg(ra_v[uniq_inv], dec_v[uniq_inv])
+            tp_unique_projected = 0
+
+            def _ensure_tp_checked(indices: Sequence[int]) -> None:
+                nonlocal tp_unique_projected
+                todo = sorted({int(i) for i in indices if not tp_checked[int(i)]})
+                if not todo:
+                    return
+                todo_arr = np.asarray(todo, dtype=np.int64)
+                in_sub, sec_sub = sdev_filter.filter_points(ra_v[todo_arr], dec_v[todo_arr])
+                in_sdev_v[todo_arr] = in_sub
+                sec_ref_v[todo_arr] = sec_sub
+                gal_b_v[todo_arr] = gal_b_pre[todo_arr]
+                tp_checked[todo_arr] = True
+                tp_unique_projected += int(todo_arr.size)
 
             shard_selected_sids: list[Any] = []
             shard_phys_entries: list[dict[str, Any]] = []
+            shard_low_added = 0
+            shard_high_added = 0
+            tp_pair_batch = max(per_shard_pair_cap * 3, 64)
 
-            for i_a, i_b, sep_ab in pre_pairs:
+            for b_start in range(0, len(pre_pairs), tp_pair_batch):
                 if len(shard_phys_entries) >= per_shard_pair_cap:
                     break
-                if not (in_sdev_v[i_a] and in_sdev_v[i_b]):
-                    continue
+                batch_pairs = pre_pairs[b_start : b_start + tp_pair_batch]
+                batch_star_idx = [idx_p for i_a, i_b, _ in batch_pairs for idx_p in (i_a, i_b)]
+                _ensure_tp_checked(batch_star_idx)
 
-                if (float(gmag_v[i_a]), str(sid_v[i_a])) <= (
-                    float(gmag_v[i_b]),
-                    str(sid_v[i_b]),
-                ):
-                    idx_br, idx_fa = int(i_a), int(i_b)
-                else:
-                    idx_br, idx_fa = int(i_b), int(i_a)
-
-                sid_br_str = str(sid_v[idx_br].item())
-                sid_fa_str = str(sid_v[idx_fa].item())
-                phys_key = (sid_br_str, sid_fa_str)
-                if phys_key in seen_phys_keys:
-                    continue
-
-                b_pair = float(gal_b_v[idx_br])
-                is_low_b = abs(b_pair) < 10.0
-                is_high_b = abs(b_pair) >= 20.0
-
-                if len(physical_pairs) + len(shard_phys_entries) >= int(max_physical_pairs):
-                    need_low = (not is_synthetic) and (n_low_b_found < int(min_low_b_pairs))
-                    need_high = (not is_synthetic) and (n_high_b_found < int(min_high_b_pairs))
-                    if not ((need_low and is_low_b) or (need_high and is_high_b)):
+                for i_a, i_b, sep_ab in batch_pairs:
+                    if len(shard_phys_entries) >= per_shard_pair_cap:
+                        break
+                    if not (in_sdev_v[i_a] and in_sdev_v[i_b]):
                         continue
 
-                nb_indices_br = balls_by_idx[idx_br]
-                nb_indices_fa = balls_by_idx[idx_fa]
+                    if (float(gmag_v[i_a]), str(sid_v[i_a])) <= (
+                        float(gmag_v[i_b]),
+                        str(sid_v[i_b]),
+                    ):
+                        idx_br, idx_fa = int(i_a), int(i_b)
+                    else:
+                        idx_br, idx_fa = int(i_b), int(i_a)
 
-                def _build_extra_nbs(
-                    idx_self: int, idx_partner: int, ball: list[int]
-                ) -> tuple[GaiaNeighbor, ...]:
-                    extras: list[GaiaNeighbor] = []
-                    for idx_m in ball:
-                        if idx_m == idx_self or idx_m == idx_partner:
+                    sid_br_str = str(sid_v[idx_br].item())
+                    sid_fa_str = str(sid_v[idx_fa].item())
+                    phys_key = (sid_br_str, sid_fa_str)
+                    if phys_key in seen_phys_keys:
+                        continue
+
+                    b_pair = float(gal_b_v[idx_br])
+                    is_low_b = abs(b_pair) < 10.0
+                    is_high_b = abs(b_pair) >= 20.0
+
+                    if not is_synthetic:
+                        if is_low_b and (n_low_b_found + shard_low_added) >= low_b_cap:
                             continue
-                        sep_m_arr, pa_m_arr = compute_pair_sep_and_pa_rad(
-                            ra_v[idx_self], dec_v[idx_self], ra_v[idx_m], dec_v[idx_m]
-                        )
-                        sep_m = float(sep_m_arr)
-                        if sep_m < constants.scan_mask_max_sep_arcsec and (
-                            float(gmag_v[idx_m])
-                            <= float(gmag_v[idx_self]) + constants.scan_mask_neighbor_delta_g_max
-                        ):
-                            extras.append(
-                                GaiaNeighbor(
-                                    neighbor_id=str(sid_v[idx_m].item()),
-                                    sep_arcsec=sep_m,
-                                    pa_rad=float(pa_m_arr),
-                                    g_mag=float(gmag_v[idx_m]),
-                                    is_synthetic=bool(is_synthetic),
-                                )
+                        if is_high_b and (n_high_b_found + shard_high_added) >= high_b_cap:
+                            continue
+
+                    if len(physical_pairs) + len(shard_phys_entries) >= int(max_physical_pairs):
+                        need_low = (not is_synthetic) and ((n_low_b_found + shard_low_added) < int(min_low_b_pairs))
+                        need_high = (not is_synthetic) and ((n_high_b_found + shard_high_added) < int(min_high_b_pairs))
+                        if not ((need_low and is_low_b) or (need_high and is_high_b)):
+                            continue
+
+                    nb_indices_br = tree.query_ball_point(
+                        xyz_v[idx_br], r=max_chord * (1.0 + 1e-6)
+                    )
+                    nb_indices_fa = tree.query_ball_point(
+                        xyz_v[idx_fa], r=max_chord * (1.0 + 1e-6)
+                    )
+                    _ensure_tp_checked([*nb_indices_br, *nb_indices_fa])
+
+                    def _build_extra_nbs(
+                        idx_self: int, idx_partner: int, ball: list[int]
+                    ) -> tuple[GaiaNeighbor, ...]:
+                        extras: list[GaiaNeighbor] = []
+                        for idx_m in ball:
+                            if idx_m == idx_self or idx_m == idx_partner:
+                                continue
+                            sep_m_arr, pa_m_arr = compute_pair_sep_and_pa_rad(
+                                ra_v[idx_self], dec_v[idx_self], ra_v[idx_m], dec_v[idx_m]
                             )
-                            if in_sdev_v[idx_m]:
-                                m_str = str(sid_v[idx_m].item())
-                                partition_records_by_sid.setdefault(
-                                    m_str,
-                                    PartitionRecord(
-                                        partition="S_dev",
-                                        source_id=m_str,
-                                        ra_deg=float(ra_v[idx_m]),
-                                        dec_deg=float(dec_v[idx_m]),
-                                        role="k_neighbor",
-                                    ),
+                            sep_m = float(sep_m_arr)
+                            if sep_m < constants.scan_mask_max_sep_arcsec and (
+                                float(gmag_v[idx_m])
+                                <= float(gmag_v[idx_self]) + constants.scan_mask_neighbor_delta_g_max
+                            ):
+                                extras.append(
+                                    GaiaNeighbor(
+                                        neighbor_id=str(sid_v[idx_m].item()),
+                                        sep_arcsec=sep_m,
+                                        pa_rad=float(pa_m_arr),
+                                        g_mag=float(gmag_v[idx_m]),
+                                        is_synthetic=bool(is_synthetic),
+                                    )
                                 )
-                    return tuple(extras)
+                                if in_sdev_v[idx_m]:
+                                    m_str = str(sid_v[idx_m].item())
+                                    partition_records_by_sid.setdefault(
+                                        m_str,
+                                        PartitionRecord(
+                                            partition="S_dev",
+                                            source_id=m_str,
+                                            ra_deg=float(ra_v[idx_m]),
+                                            dec_deg=float(dec_v[idx_m]),
+                                            role="k_neighbor",
+                                        ),
+                                    )
+                        return tuple(extras)
 
-                _, pa_br_rad = compute_pair_sep_and_pa_rad(
-                    ra_v[idx_br], dec_v[idx_br], ra_v[idx_fa], dec_v[idx_fa]
-                )
-                sep_fa_arr, pa_fa_rad = compute_pair_sep_and_pa_rad(
-                    ra_v[idx_fa], dec_v[idx_fa], ra_v[idx_br], dec_v[idx_br]
-                )
+                    _, pa_br_rad = compute_pair_sep_and_pa_rad(
+                        ra_v[idx_br], dec_v[idx_br], ra_v[idx_fa], dec_v[idx_fa]
+                    )
+                    sep_fa_arr, pa_fa_rad = compute_pair_sep_and_pa_rad(
+                        ra_v[idx_fa], dec_v[idx_fa], ra_v[idx_br], dec_v[idx_br]
+                    )
 
-                seen_phys_keys.add(phys_key)
+                    seen_phys_keys.add(phys_key)
+                    if is_low_b:
+                        shard_low_added += 1
+                    elif is_high_b:
+                        shard_high_added += 1
 
-                partition_records_by_sid[sid_br_str] = PartitionRecord(
-                    partition="S_dev",
-                    source_id=sid_br_str,
-                    ra_deg=float(ra_v[idx_br]),
-                    dec_deg=float(dec_v[idx_br]),
-                    role="target",
-                )
-                partition_records_by_sid[sid_fa_str] = PartitionRecord(
-                    partition="S_dev",
-                    source_id=sid_fa_str,
-                    ra_deg=float(ra_v[idx_fa]),
-                    dec_deg=float(dec_v[idx_fa]),
-                    role="target",
-                )
+                    partition_records_by_sid[sid_br_str] = PartitionRecord(
+                        partition="S_dev",
+                        source_id=sid_br_str,
+                        ra_deg=float(ra_v[idx_br]),
+                        dec_deg=float(dec_v[idx_br]),
+                        role="target",
+                    )
+                    partition_records_by_sid[sid_fa_str] = PartitionRecord(
+                        partition="S_dev",
+                        source_id=sid_fa_str,
+                        ra_deg=float(ra_v[idx_fa]),
+                        dec_deg=float(dec_v[idx_fa]),
+                        role="target",
+                    )
 
-                shard_selected_sids.extend([sid_v[idx_br].item(), sid_v[idx_fa].item()])
-                shard_phys_entries.append(
-                    {
-                        "physical_pair_id": f"GDR4_S0_{sid_br_str}_{sid_fa_str}",
-                        "gs_key": gs_key,
-                        "brighter": {
-                            "raw_sid": sid_v[idx_br].item(),
-                            "source_id": sid_br_str,
-                            "neighbor_id": sid_fa_str,
-                            "ra_deg": float(ra_v[idx_br]),
-                            "dec_deg": float(dec_v[idx_br]),
-                            "galactic_b_deg": float(gal_b_v[idx_br]),
-                            "sep_arcsec": sep_ab,
-                            "pa_rad": float(pa_br_rad),
-                            "g_mag_star": float(gmag_v[idx_br]),
-                            "g_mag_neighbor": float(gmag_v[idx_fa]),
-                            "f0_ref_e_s": float(gflux_v[idx_br]),
-                            "sector_tess_ref": int(sec_ref_v[idx_br]),
-                            "extra_neighbors": _build_extra_nbs(idx_br, idx_fa, nb_indices_br),
-                        },
-                        "fainter": {
-                            "raw_sid": sid_v[idx_fa].item(),
-                            "source_id": sid_fa_str,
-                            "neighbor_id": sid_br_str,
-                            "ra_deg": float(ra_v[idx_fa]),
-                            "dec_deg": float(dec_v[idx_fa]),
-                            "galactic_b_deg": float(gal_b_v[idx_fa]),
-                            "sep_arcsec": float(sep_fa_arr),
-                            "pa_rad": float(pa_fa_rad),
-                            "g_mag_star": float(gmag_v[idx_fa]),
-                            "g_mag_neighbor": float(gmag_v[idx_br]),
-                            "f0_ref_e_s": float(gflux_v[idx_fa]),
-                            "sector_tess_ref": int(sec_ref_v[idx_fa]),
-                            "extra_neighbors": _build_extra_nbs(idx_fa, idx_br, nb_indices_fa),
-                        },
-                    }
-                )
-
+                    shard_selected_sids.extend([sid_v[idx_br].item(), sid_v[idx_fa].item()])
+                    shard_phys_entries.append(
+                        {
+                            "physical_pair_id": f"GDR4_S0_{sid_br_str}_{sid_fa_str}",
+                            "gs_key": gs_key,
+                            "brighter": {
+                                "raw_sid": sid_v[idx_br].item(),
+                                "source_id": sid_br_str,
+                                "neighbor_id": sid_fa_str,
+                                "ra_deg": float(ra_v[idx_br]),
+                                "dec_deg": float(dec_v[idx_br]),
+                                "galactic_b_deg": float(gal_b_v[idx_br]),
+                                "sep_arcsec": sep_ab,
+                                "pa_rad": float(pa_br_rad),
+                                "g_mag_star": float(gmag_v[idx_br]),
+                                "g_mag_neighbor": float(gmag_v[idx_fa]),
+                                "f0_ref_e_s": float(gflux_v[idx_br]),
+                                "sector_tess_ref": int(sec_ref_v[idx_br]),
+                                "extra_neighbors": _build_extra_nbs(idx_br, idx_fa, nb_indices_br),
+                            },
+                            "fainter": {
+                                "raw_sid": sid_v[idx_fa].item(),
+                                "source_id": sid_fa_str,
+                                "neighbor_id": sid_br_str,
+                                "ra_deg": float(ra_v[idx_fa]),
+                                "dec_deg": float(dec_v[idx_fa]),
+                                "galactic_b_deg": float(gal_b_v[idx_fa]),
+                                "sep_arcsec": float(sep_fa_arr),
+                                "pa_rad": float(pa_fa_rad),
+                                "g_mag_star": float(gmag_v[idx_fa]),
+                                "g_mag_neighbor": float(gmag_v[idx_br]),
+                                "f0_ref_e_s": float(gflux_v[idx_fa]),
+                                "sector_tess_ref": int(sec_ref_v[idx_fa]),
+                                "extra_neighbors": _build_extra_nbs(idx_fa, idx_br, nb_indices_fa),
+                            },
+                        }
+                    )
             if not shard_phys_entries:
+                _log_progress(
+                    verbose,
+                    "S_dev",
+                    f"Shard {Path(gs_key).name}: 0 en silicio (pre_pairs={len(pre_pairs)}, "
+                    f"tess_point_unique={tp_unique_projected}).",
+                )
                 continue
 
             ep_comp = active_client.find_companion_keys(EPOCH_PHOTOMETRY_PREFIX, gs_key)
@@ -2595,7 +2811,7 @@ def run_sdev_pretest_s0(
                 "S_dev",
                 f"Shard {Path(gs_key).name}: pares={len(physical_pairs)}/{max_physical_pairs} "
                 f"(|b|<10: {n_low_b_found}, |b|>=20: {n_high_b_found}, "
-                f"tess_point_unique={uniq_inv.size}).",
+                f"tess_point_unique={tp_unique_projected}).",
             )
 
             strata_ok = is_synthetic or (
@@ -2803,6 +3019,14 @@ def run_sdev_pretest_s0(
                         "passes_multisec_p7p0d": rec_p70.passes_multisec,
                         "is_synthetic": bool(is_synthetic),
                     }
+                )
+
+            if ((pair_idx + 1) % 25 == 0) or ((pair_idx + 1) == len(physical_pairs)):
+                _log_progress(
+                    verbose,
+                    "S_dev-eval",
+                    f"Evaluados {pair_idx + 1}/{len(physical_pairs)} pares fisicos "
+                    f"({len(records_p3_all)} componentes).",
                 )
 
         # 4. Escribir s0_pairs_sdev.parquet (cuando se especifica ruta) y s0_summary.json

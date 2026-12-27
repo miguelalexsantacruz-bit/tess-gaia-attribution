@@ -1265,10 +1265,10 @@ def test_synthetic_b1b_streaming_accumulator_matches_direct_reference() -> None:
         202: (16, 16, 0, 0, 0, False),
     }
     asf_all: dict[int, tuple[str, str]] = {
-        101: ("CONSTANT", ""),
+        101: ("NON_VARIABLE", ""),
         102: ("VARIABLE", "ECL"),
         201: ("VARIABLE", "RR"),
-        202: ("NOT_AVAILABLE", ""),
+        202: ("POSSIBLE", ""),
     }
 
     # Shard 1 incluye ademas fuente 999 ausente en asp/asf para verificar inner-join estricto
@@ -1320,10 +1320,15 @@ def test_synthetic_b1b_streaming_accumulator_matches_direct_reference() -> None:
 
     hard_j = (nobs_j <= 0) | (~np.isfinite(t_j)) | (~np.isfinite(sig_j)) | (sig_j <= 0.0)
     is_var_j = np.array(
-        [("VAR" in asf_all[int(s)][0].upper() and "NOT" not in asf_all[int(s)][0].upper()) for s in s_j],
+        [asf_all[int(s)][0].strip().upper() == "VARIABLE" for s in s_j],
         dtype=bool,
     )
-    is_const_j = ~is_var_j
+    is_const_j = np.array(
+        [asf_all[int(s)][0].strip().upper() in ("NON_VARIABLE", "CONSTANT") for s in s_j],
+        dtype=bool,
+    )
+    assert int(np.sum(is_const_j)) == 2  # NON_VARIABLE (sid=101), nunca clasificado como VARIABLE
+    assert int(np.sum(is_var_j)) == 5    # VARIABLE estricto (sids=102, 201)
     is_ecl_j = np.array(["ECL" in asf_all[int(s)][1].upper() for s in s_j], dtype=bool)
 
     assert acc.proc_acc.finalize() == _audit_bitmask_column(proc_j, hard_j, is_const_j, is_var_j, is_ecl_j)
@@ -1332,3 +1337,87 @@ def test_synthetic_b1b_streaming_accumulator_matches_direct_reference() -> None:
     assert acc.accounting_summary() == _compute_accounting_direct(
         s_j, nobs_j, hard_j, asp_all, [101, 102, 201, 202]
     )
+
+
+def test_synthetic_adaptive_quadtree_region_stratification() -> None:
+    """Verifica codificacion adaptativa HEALPix (000, 701013, 9333) y prioridad no ambigua en S_dev."""
+    from tess_gaia_attribution.diagnostics.s0_runner import (
+        _PartitionSiliconFilter,
+        _hpx12_to_adaptive_key,
+        _partition_regions_by_strata,
+    )
+
+    assert _hpx12_to_adaptive_key(0).startswith("000")
+    assert _hpx12_to_adaptive_key(118_603_776).startswith("701013")
+    assert _hpx12_to_adaptive_key(167_510_016).startswith("9333")
+
+    ra_gal_sdev, dec_gal_sdev = 135.0, -45.0  # Vela/Puppis: cara 9, |b|<10 y dentro de S_dev
+    hpx_gal = int(healpix_ang2pix_nest(4096, np.array([ra_gal_sdev]), np.array([dec_gal_sdev]))[0])
+    tok_gal = _hpx12_to_adaptive_key(hpx_gal)[:5]
+    assert tok_gal.startswith("9")
+
+    synth_tokens = [
+        "000", "0010", "002", "003",
+        "1000", "1001", "1010", "1100", "1101",
+        "200", "201", "202", "2030", "2031", "2032", "2033",
+        "3000", "3001", "3002", "3003",
+        "400", "401", "402", "403",
+        "500", "501", "502", "503",
+        "600", "601", "602", "603",
+        "701013",
+        tok_gal,
+        "9330", "9331", "9332", "9333",
+    ]
+    ra_g, dec_g = np.meshgrid(np.linspace(1.0, 359.0, 72), np.linspace(-88.0, 88.0, 36))
+    ra_flat, dec_flat = ra_g.ravel(), dec_g.ravel()
+    hpx_flat = healpix_ang2pix_nest(4096, ra_flat, dec_flat)
+    keys_flat = [_hpx12_to_adaptive_key(int(h)) for h in hpx_flat.tolist()]
+    sample_by_tok: dict[str, tuple[int, float, float]] = {tok_gal: (hpx_gal, ra_gal_sdev, dec_gal_sdev)}
+    for tok in synth_tokens:
+        if tok in sample_by_tok:
+            continue
+        for h_v, r_v, d_v, k_v in zip(hpx_flat.tolist(), ra_flat.tolist(), dec_flat.tolist(), keys_flat):
+            if k_v.startswith(tok):
+                sample_by_tok[tok] = (int(h_v), float(r_v), float(d_v))
+                break
+
+    tables: dict[str, SyntheticVOParquetTable] = {}
+    for tok in synth_tokens:
+        key_p = f"{GAIA_SOURCE_PREFIX}region={tok}/sector_001/GaiaSource_{tok}_001_001.parquet"
+        if tok in sample_by_tok:
+            h_v, r_v, d_v = sample_by_tok[tok]
+            tables[key_p] = SyntheticVOParquetTable(
+                {
+                    "source_id": np.array([h_v << 35], dtype=np.int64),
+                    "ra": np.array([r_v], dtype=np.float64),
+                    "dec": np.array([d_v], dtype=np.float64),
+                }
+            )
+        else:
+            tables[key_p] = SyntheticVOParquetTable(
+                {
+                    "source_id": np.empty(0, dtype=np.int64),
+                    "ra": np.empty(0, dtype=np.float64),
+                    "dec": np.empty(0, dtype=np.float64),
+                }
+            )
+
+    manifest = _build_canonical_policy_a_manifest()
+    sdev_filter = _PartitionSiliconFilter(manifest, "S_dev", use_tess_point=False)
+    with GaiaDR4VOParquetClient(synthetic_tables=tables) as client:
+        sa, sb, _ = _partition_regions_by_strata(
+            client, GAIA_SOURCE_PREFIX, sdev_filter, stratify_by="galactic_b"
+        )
+
+    sa_toks = [r.rstrip("/").rsplit("region=", 1)[-1] for r in sa]
+    sb_toks = [r.rstrip("/").rsplit("region=", 1)[-1] for r in sb]
+    assert tok_gal in sa_toks
+    assert any(t.startswith("2") for t in sb_toks)
+    for lst in (sa_toks, sb_toks):
+        seen_ambig = False
+        for t in lst:
+            is_a = t.startswith(("10", "11"))
+            if is_a:
+                seen_ambig = True
+            else:
+                assert not seen_ambig, f"Token no ambiguo {t} detras de prefijo ambiguo en {lst}"
