@@ -388,3 +388,72 @@ def test_loo_pit_exact_in_b2_regime_over_256_nodes() -> None:
     )
     np.testing.assert_allclose(u_chunked, u_single, rtol=0.0, atol=1e-13)
     assert np.all((u_chunked > 0.0) & (u_chunked < 1.0))
+
+
+def test_fusion_unresolved_gaia_pair_respects_2d_vs_1d_window_class() -> None:
+    """Verifica en `fuse_level0_level1` el umbral 1.15\" (2D, G=12.0) vs 0.80\" (1D, G=14.0) en sep=1.00\"."""
+    coords = _make_grid_coords(7)
+    prf = AnalyticGaussianPRF(sigma_px=0.75, is_synthetic=True)
+    var_phot = np.full(coords.shape[0], 9.0, dtype=np.float64)
+    sigma_phot = build_photonic_covariance(var_phot, coords)
+    sigma_wcs = np.diag([0.05 ** 2, 0.05 ** 2])
+
+    p_ref, _ = prf.evaluate(np.array([3.30, 3.40]), coords)
+    diff_img = DifferentialImage(d=500.0 * p_ref, var_phot=var_phot, pixel_coords=coords)
+
+    # 1) Par brillante (G = 12.0 <= 13.0, ventana 2D) con min_sep_arcsec = 1.00" (< 1.15"):
+    #    unresolved_gaia_pair debe ser True incluso sin pasar scan_masks explicito
+    star_2d_a = CandidateStar(
+        star_id="SYNTH_2D_A",
+        pos_px=np.array([3.30, 3.40]),
+        g_mag=12.0,
+        min_sep_arcsec=1.00,
+        is_synthetic=True,
+    )
+    star_2d_b = CandidateStar(
+        star_id="SYNTH_2D_B",
+        pos_px=np.array([3.348, 3.40]),
+        g_mag=12.0,
+        min_sep_arcsec=1.00,
+        is_synthetic=True,
+    )
+    fus_2d = fuse_level0_level1(
+        diff_image=diff_img,
+        stars=[star_2d_a, star_2d_b],
+        prf_model=prf,
+        sigma_phot=sigma_phot,
+        sigma_wcs_tot=sigma_wcs,
+    )
+    assert fus_2d.unresolved_gaia_pair["SYNTH_2D_A"] is True
+    assert fus_2d.unresolved_gaia_pair["SYNTH_2D_B"] is True
+    assert ("SYNTH_2D_A", "SYNTH_2D_B") in fus_2d.aggregated_pair_probs
+    assert fus_2d.aggregated_pair_probs[("SYNTH_2D_A", "SYNTH_2D_B")] == pytest.approx(
+        fus_2d.p01_all[1] + fus_2d.p01_all[2], abs=1e-12
+    )
+
+    # 2) Misma separacion min_sep_arcsec = 1.00" pero G = 14.0 (> 13.0, ventana 1D >= 0.80"):
+    #    unresolved_gaia_pair debe ser False
+    star_1d_a = CandidateStar(
+        star_id="SYNTH_1D_A",
+        pos_px=np.array([3.30, 3.40]),
+        g_mag=14.0,
+        min_sep_arcsec=1.00,
+        is_synthetic=True,
+    )
+    star_1d_b = CandidateStar(
+        star_id="SYNTH_1D_B",
+        pos_px=np.array([3.348, 3.40]),
+        g_mag=14.0,
+        min_sep_arcsec=1.00,
+        is_synthetic=True,
+    )
+    fus_1d = fuse_level0_level1(
+        diff_image=diff_img,
+        stars=[star_1d_a, star_1d_b],
+        prf_model=prf,
+        sigma_phot=sigma_phot,
+        sigma_wcs_tot=sigma_wcs,
+    )
+    assert fus_1d.unresolved_gaia_pair["SYNTH_1D_A"] is False
+    assert fus_1d.unresolved_gaia_pair["SYNTH_1D_B"] is False
+    assert fus_1d.aggregated_pair_probs == {}

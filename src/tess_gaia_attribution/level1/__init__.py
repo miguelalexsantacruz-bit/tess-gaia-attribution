@@ -18,7 +18,11 @@ from .likelihood import (
     precompute_level1_depth_curve,
 )
 from .power import compute_exact_snr_g, compute_level1_power
-from .scan_mask import apply_scan_angle_mask, compute_geometric_scan_mask
+from .scan_mask import (
+    apply_scan_angle_mask,
+    compute_geometric_scan_mask,
+    resolve_af_window_thresholds,
+)
 from .templates import (
     EclipseTemplate,
     EmpiricalFoldedTemplate,
@@ -64,6 +68,7 @@ __all__ = [
     "gaia_tcb_to_btjd",
     "gaia_tcb_to_btjd_analytic",
     "precompute_level1_depth_curve",
+    "resolve_af_window_thresholds",
     "resolve_series_btjd",
     "select_competitive_modes",
 ]

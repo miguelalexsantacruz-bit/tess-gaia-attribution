@@ -977,7 +977,10 @@ def test_synthetic_b1_to_b2_hard_gate_deterministic_ephemeris_and_s0_end_to_end(
             output_summary_json_path=summary_json,
             client=synth_client,
             max_physical_pairs=2,
-            n_mc=40,
+            m_t0=4,
+            n_mc=20,
+            n_boot=100,
+            run_sensitivity_matrix=False,
             use_tess_point=False,
             is_synthetic=True,
         )
@@ -997,9 +1000,8 @@ def test_synthetic_b1_to_b2_hard_gate_deterministic_ephemeris_and_s0_end_to_end(
     assert saved_summary["b1_frozen_rule"]["rule_status"] == "frozen"
     assert saved_summary["n_physical_pairs"] == 2
     assert saved_summary["n_components_evaluated"] == 4
-    assert saved_summary["global"]["n_pairs_evaluated"] == 4
-    assert saved_summary["by_component_role"]["brighter"]["n_pairs_evaluated"] == 2
-    assert saved_summary["by_component_role"]["fainter"]["n_pairs_evaluated"] == 2
+    assert saved_summary["global_poststratified"]["n_clusters"] == 2
+    assert saved_summary["global_poststratified"]["n_components"] == 4
     assert isinstance(saved_summary["scope_restricted_to_multisector_or_wide"], bool)
 
 
@@ -2361,3 +2363,440 @@ def test_synthetic_b1a_linked_artifact_mode_and_validation_errors(tmp_path: Path
             is_synthetic=True,
             verbose=False,
         )
+
+
+# ---------------------------------------------------------------------------
+# 12. Paso 2B.2: cross-shard >= 3.0", 3 estratos + 10*/11*, attrition/IPW y matriz 18 specs
+# ---------------------------------------------------------------------------
+
+
+def _build_minimal_synthetic_scan_law_table(
+    targets: list[tuple[float, float]],
+    n_epochs: int = 24,
+) -> SyntheticVOParquetTable:
+    """Construye CommandedScanLaw SINTETICA cubriendo `targets` en `n_epochs` epocas."""
+    omega = np.deg2rad(60.0 / 3600.0)
+    b1_l, r1_l, d1_l, s1_l, ob_l = [], [], [], [], []
+    ob_base = np.int64(700_000_000_000_000)
+    blocks: list[tuple[float, float, float, float]] = []
+    for t_i, (ra_c, dec_c) in enumerate(targets):
+        for k_ep in range(n_epochs):
+            t_c = 3150.0 + 15.13 * float(k_ep) + 0.1 * float(t_i)
+            psi_c = 0.5 * np.pi + 0.15 * np.sin(float(k_ep))
+            blocks.append((t_c, ra_c, dec_c, psi_c))
+    for t_c, ra_c, dec_c, psi_c in sorted(blocks, key=lambda x: x[0]):
+        ra_r, dec_r = np.deg2rad(ra_c), np.deg2rad(dec_c)
+        u_c = np.array([np.cos(dec_r) * np.cos(ra_r), np.cos(dec_r) * np.sin(ra_r), np.sin(dec_r)])
+        e_c = np.array([-np.sin(ra_r), np.cos(ra_r), 0.0])
+        n_c = np.array([-np.sin(dec_r) * np.cos(ra_r), -np.sin(dec_r) * np.sin(ra_r), np.cos(dec_r)])
+        v_c = np.sin(psi_c) * e_c + np.cos(psi_c) * n_c
+        dt_s = np.array([-20.0, -10.0, 0.0, 10.0, 20.0], dtype=np.float64)
+        ph = omega * dt_s
+        u_b = np.cos(ph)[:, None] * u_c[None, :] + np.sin(ph)[:, None] * v_c[None, :]
+        v_b = -np.sin(ph)[:, None] * u_c[None, :] + np.cos(ph)[:, None] * v_c[None, :]
+        ra_b = np.mod(np.arctan2(u_b[:, 1], u_b[:, 0]), 2.0 * np.pi)
+        dec_b = np.arcsin(np.clip(u_b[:, 2], -1.0, 1.0))
+        eb = np.column_stack((-np.sin(ra_b), np.cos(ra_b), np.zeros_like(ra_b)))
+        nb = np.column_stack((-np.sin(dec_b) * np.cos(ra_b), -np.sin(dec_b) * np.sin(ra_b), np.cos(dec_b)))
+        b1_l.append(t_c + dt_s / 86_400.0)
+        r1_l.append(np.rad2deg(ra_b))
+        d1_l.append(np.rad2deg(dec_b))
+        s1_l.append(np.rad2deg(np.arctan2(np.sum(v_b * eb, axis=-1), np.sum(v_b * nb, axis=-1))))
+        ob_l.append(ob_base + np.round((t_c - 3000.0) * 86_400.0e9 + dt_s * 1.0e9).astype(np.int64))
+    b1_a = np.concatenate(b1_l)
+    r1_a = np.concatenate(r1_l)
+    d1_a = np.concatenate(d1_l)
+    s1_a = np.concatenate(s1_l)
+    ob_a = np.concatenate(ob_l)
+    return SyntheticVOParquetTable(
+        {
+            "obmt_time": ob_a,
+            "bjd_fov1": b1_a,
+            "bjd_fov2": b1_a + 1.0e-4,
+            "ra_fov1": r1_a,
+            "dec_fov1": d1_a,
+            "scan_angle_fov1": s1_a,
+            "ra_fov2": np.mod(r1_a + 180.0, 360.0),
+            "dec_fov2": -d1_a,
+            "scan_angle_fov2": 180.0 - s1_a,
+        }
+    )
+
+
+def _make_synthetic_epochs_table(
+    sids: list[int],
+    n_epochs: int = 24,
+    t_offset: float = 0.0,
+) -> SyntheticVOParquetTable:
+    e_sid, e_tid, e_t, e_err, e_nobs, e_acq, e_proc = [], [], [], [], [], [], []
+    for sid in sids:
+        for k_ep in range(n_epochs):
+            e_sid.append(int(sid))
+            e_tid.append(k_ep + 1)
+            e_t.append(3150.0 + 15.13 * float(k_ep) + t_offset)
+            e_err.append(35.0)
+            e_nobs.append(9)
+            e_acq.append(0)
+            e_proc.append(564)
+    return SyntheticVOParquetTable(
+        {
+            "source_id": np.asarray(e_sid, dtype=np.int64),
+            "transit_id": np.asarray(e_tid, dtype=np.int64),
+            "g_obs_time": np.asarray(e_t, dtype=np.float64),
+            "g_flux_error": np.asarray(e_err, dtype=np.float64),
+            "g_n_obs": np.asarray(e_nobs, dtype=np.int32),
+            "transit_acq_flags": np.asarray(e_acq, dtype=np.int32),
+            "transit_proc_flags": np.asarray(e_proc, dtype=np.int32),
+        }
+    )
+
+
+def test_synthetic_s0_cross_shard_buffer_and_deduplication(tmp_path: Path) -> None:
+    """Verifica cruce cross-shard con buffer >= 3.0\", vecina extra cross-shard y deduplicacion."""
+    manifest = _build_canonical_policy_a_manifest()
+    b1_json = tmp_path / "b1_valid.json"
+    b1_json.write_text(json.dumps(_build_synthetic_valid_b1_payload()), encoding="utf-8")
+
+    ra0, dec0 = _synthetic_ecliptic_to_icrs_deg(180.0, -50.0)
+    # Estrella 1 en shard A; Estrella 2 en shard B a 1.20" (par cross-shard);
+    # Estrella 3 en shard B a 1.80" de Estrella 1 (y 3.0" de Estrella 2 -> solo vecina extra, no par con 2)
+    dec1 = dec0
+    dec2 = dec0 + (1.20 / 3600.0)
+    dec3 = dec0 - (1.80 / 3600.0)
+
+    tables: dict[str, SyntheticVOParquetTable] = {
+        f"{COMMANDED_SCAN_LAW_PREFIX}CommandedScanLaw_cs.parquet": _build_minimal_synthetic_scan_law_table(
+            [(ra0, dec0)], n_epochs=24
+        ),
+        f"{GAIA_SOURCE_PREFIX}region=001/sector_001.parquet": SyntheticVOParquetTable(
+            {
+                "source_id": np.array([960001], dtype=np.int64),
+                "ra": np.array([ra0], dtype=np.float64),
+                "dec": np.array([dec1], dtype=np.float64),
+                "phot_g_mean_mag": np.array([13.2], dtype=np.float64),
+                "phot_g_mean_flux": np.array([9.0e4], dtype=np.float64),
+                "phot_g_n_obs": np.array([24], dtype=np.int32),
+                "unreliable_g_photometry": np.array([False], dtype=bool),
+            }
+        ),
+        f"{EPOCH_PHOTOMETRY_PREFIX}region=001/sector_001.parquet": _make_synthetic_epochs_table(
+            [960001], n_epochs=24
+        ),
+        f"{GAIA_SOURCE_PREFIX}region=002/sector_001.parquet": SyntheticVOParquetTable(
+            {
+                "source_id": np.array([960002, 960003], dtype=np.int64),
+                "ra": np.array([ra0, ra0], dtype=np.float64),
+                "dec": np.array([dec2, dec3], dtype=np.float64),
+                "phot_g_mean_mag": np.array([13.8, 17.5], dtype=np.float64),  # 960003 tiene dG > 3.0 respecto a 960001 -> no forma par, pero si dG=4.3 > 3.0; pongamos 16.0 para vecina extra
+                "phot_g_mean_flux": np.array([5.5e4, 8.0e3], dtype=np.float64),
+                "phot_g_n_obs": np.array([24, 24], dtype=np.int32),
+                "unreliable_g_photometry": np.array([False, False], dtype=bool),
+            }
+        ),
+        f"{EPOCH_PHOTOMETRY_PREFIX}region=002/sector_001.parquet": _make_synthetic_epochs_table(
+            [960002], n_epochs=24
+        ),
+    }
+
+    pairs_pq = (tmp_path / "cs_pairs.parquet") if _HAS_PYARROW else None
+    summary_js = tmp_path / "cs_summary.json"
+    with GaiaDR4VOParquetClient(synthetic_tables=tables, cache_dir=tmp_path / "cache") as client:
+        res = run_sdev_pretest_s0(
+            manifest_path=manifest,
+            b1_validation_json_path=b1_json,
+            output_pairs_parquet_path=pairs_pq,
+            output_summary_json_path=summary_js,
+            client=client,
+            max_physical_pairs=10,
+            m_t0=4,
+            n_mc=20,
+            n_boot=100,
+            run_sensitivity_matrix=False,
+            use_tess_point=False,
+            is_synthetic=True,
+            verbose=False,
+        )
+
+    assert res["n_physical_pairs"] == 1
+    assert res["selection_attrition"]["n_cross_shard_pairs_found"] == 1
+    assert res["selection_attrition"]["n_cross_shard_pairs_deduplicated"] == 0
+    if pairs_pq is not None:
+        import pyarrow.parquet as pq
+
+        tbl = pq.read_table(pairs_pq)
+        assert tbl.num_rows == 2
+        assert set(tbl["physical_pair_id"].to_pylist()) == {"GDR4_S0_960001_960002"}
+        assert all(tbl["is_cross_shard_pair"].to_pylist())
+
+
+def test_synthetic_s0_3strata_and_prefix_10_11_resolution() -> None:
+    """Verifica que _partition_sdev_regions_3strata resuelve prefijos 10*/11* e intercala los 3 estratos |b|."""
+    from tess_gaia_attribution.diagnostics.s0_runner import (
+        _PartitionSiliconFilter,
+        _partition_sdev_regions_3strata,
+    )
+    from tess_gaia_attribution.partitions import icrs_to_galactic_lat_deg
+
+    manifest = _build_canonical_policy_a_manifest()
+    sdev_filter = _PartitionSiliconFilter(manifest, "S_dev", use_tess_point=False)
+
+    # Encontrar 3 puntos en S_dev en los 3 estratos |b| < 10, 10 <= |b| < 20, |b| >= 20
+    pt_lt10 = pt_mid = pt_ge20 = None
+    for lam in np.linspace(125.0, 235.0, 23):
+        for bet in np.linspace(-75.0, 75.0, 31):
+            ra_p, dec_p = _synthetic_ecliptic_to_icrs_deg(float(lam), float(bet))
+            ab = abs(float(icrs_to_galactic_lat_deg(np.array([ra_p]), np.array([dec_p]))[0]))
+            if ab < 10.0 and pt_lt10 is None:
+                pt_lt10 = (ra_p, dec_p)
+            elif 10.0 <= ab < 20.0 and pt_mid is None:
+                pt_mid = (ra_p, dec_p)
+            elif ab >= 20.0 and pt_ge20 is None:
+                pt_ge20 = (ra_p, dec_p)
+    assert pt_lt10 is not None and pt_mid is not None and pt_ge20 is not None
+
+    tables = {
+        f"{GAIA_SOURCE_PREFIX}region=101/sector_001.parquet": SyntheticVOParquetTable(
+            {"source_id": np.array([1], dtype=np.int64), "ra": np.array([pt_lt10[0]]), "dec": np.array([pt_lt10[1]])}
+        ),
+        f"{GAIA_SOURCE_PREFIX}region=112/sector_001.parquet": SyntheticVOParquetTable(
+            {"source_id": np.array([2], dtype=np.int64), "ra": np.array([pt_mid[0]]), "dec": np.array([pt_mid[1]])}
+        ),
+        f"{GAIA_SOURCE_PREFIX}region=203/sector_001.parquet": SyntheticVOParquetTable(
+            {"source_id": np.array([3], dtype=np.int64), "ra": np.array([pt_ge20[0]]), "dec": np.array([pt_ge20[1]])}
+        ),
+    }
+
+    with GaiaDR4VOParquetClient(synthetic_tables=tables) as client:
+        lt10, mid, ge20, trace = _partition_sdev_regions_3strata(
+            client, GAIA_SOURCE_PREFIX, sdev_filter
+        )
+
+    assert len(lt10) == 1
+    assert len(mid) == 1
+    assert len(ge20) == 1
+    assert trace["n_regions_detected"] == 2
+    assert trace["n_regions_resolved"] == 2
+    assert set(trace["resolved_faces_by_token_sample"].keys()) == {"101", "112"}
+
+
+def test_synthetic_s0_attrition_ipw_oversampling_and_poststratification(tmp_path: Path) -> None:
+    """Verifica selection_attrition exacto, sobremuestreo IPW en celda critica y post-estratificacion."""
+    from tess_gaia_attribution.partitions import icrs_to_galactic_lat_deg
+
+    manifest = _build_canonical_policy_a_manifest()
+    b1_json = tmp_path / "b1_valid.json"
+    b1_json.write_text(json.dumps(_build_synthetic_valid_b1_payload()), encoding="utf-8")
+
+    # Punto con |b| >= 20 deg en S_dev
+    ra_hi, dec_hi = _synthetic_ecliptic_to_icrs_deg(180.0, 45.0)
+    assert abs(float(icrs_to_galactic_lat_deg(np.array([ra_hi]), np.array([dec_hi]))[0])) >= 20.0
+
+    # Shard 1 (fase base):
+    # - Par 1 (celda critica: sep=1.00", |b|>=20): sids 970001, 970002 (con epocas)
+    # - Par 3 (sin EpochPhotometry para fainter): sids 970005, 970006
+    # - Fila unreliable_g: sid 970007
+    # - Fila phot_g_n_obs == 0: sid 970008
+    s1_sids = np.array([970001, 970002, 970005, 970006, 970007, 970008], dtype=np.int64)
+    s1_ras = np.array([ra_hi, ra_hi, ra_hi + 0.10, ra_hi + 0.10, ra_hi + 0.15, ra_hi + 0.20])
+    s1_decs = np.array([
+        dec_hi, dec_hi + 1.00 / 3600.0,
+        dec_hi, dec_hi + 1.50 / 3600.0,
+        dec_hi, dec_hi,
+    ])
+
+    # Shard 2 (fase base, completa cuota max_physical_pairs=2):
+    # - Par 2 (no critico: sep=2.00", |b|>=20): sids 970003, 970004
+    s2_sids = np.array([970003, 970004], dtype=np.int64)
+    s2_ras = np.array([ra_hi + 0.05, ra_hi + 0.05])
+    s2_decs = np.array([dec_hi, dec_hi + 2.00 / 3600.0])
+
+    # Shard 3 (para fase de sobremuestreo de celda critica):
+    # - Par 4 (celda critica: sep=0.95", |b|>=20): sids 970011, 970012
+    s3_sids = np.array([970011, 970012], dtype=np.int64)
+    s3_ras = np.array([ra_hi + 0.30, ra_hi + 0.30])
+    s3_decs = np.array([dec_hi, dec_hi + 0.95 / 3600.0])
+
+    tables = {
+        f"{COMMANDED_SCAN_LAW_PREFIX}CommandedScanLaw_ipw.parquet": _build_minimal_synthetic_scan_law_table(
+            [(ra_hi, dec_hi)], n_epochs=24
+        ),
+        f"{GAIA_SOURCE_PREFIX}region=001/sector_001.parquet": SyntheticVOParquetTable(
+            {
+                "source_id": s1_sids,
+                "ra": s1_ras,
+                "dec": s1_decs,
+                "phot_g_mean_mag": np.full(6, 13.5),
+                "phot_g_mean_flux": np.full(6, 7.0e4),
+                "phot_g_n_obs": np.array([24, 24, 24, 24, 24, 0], dtype=np.int32),
+                "unreliable_g_photometry": np.array([False, False, False, False, True, False], dtype=bool),
+            }
+        ),
+        f"{EPOCH_PHOTOMETRY_PREFIX}region=001/sector_001.parquet": _make_synthetic_epochs_table(
+            [970001, 970002, 970005], n_epochs=24
+        ),
+        f"{GAIA_SOURCE_PREFIX}region=002/sector_001.parquet": SyntheticVOParquetTable(
+            {
+                "source_id": s2_sids,
+                "ra": s2_ras,
+                "dec": s2_decs,
+                "phot_g_mean_mag": np.array([13.5, 13.8]),
+                "phot_g_mean_flux": np.array([7.0e4, 5.5e4]),
+                "phot_g_n_obs": np.array([24, 24], dtype=np.int32),
+                "unreliable_g_photometry": np.array([False, False], dtype=bool),
+            }
+        ),
+        f"{EPOCH_PHOTOMETRY_PREFIX}region=002/sector_001.parquet": _make_synthetic_epochs_table(
+            [970003, 970004], n_epochs=24
+        ),
+        f"{GAIA_SOURCE_PREFIX}region=003/sector_001.parquet": SyntheticVOParquetTable(
+            {
+                "source_id": s3_sids,
+                "ra": s3_ras,
+                "dec": s3_decs,
+                "phot_g_mean_mag": np.array([13.4, 13.9]),
+                "phot_g_mean_flux": np.array([7.5e4, 5.0e4]),
+                "phot_g_n_obs": np.array([24, 24], dtype=np.int32),
+                "unreliable_g_photometry": np.array([False, False], dtype=bool),
+            }
+        ),
+        f"{EPOCH_PHOTOMETRY_PREFIX}region=003/sector_001.parquet": _make_synthetic_epochs_table(
+            [970011, 970012], n_epochs=24
+        ),
+    }
+
+    summary_js = tmp_path / "ipw_summary.json"
+    with GaiaDR4VOParquetClient(synthetic_tables=tables, cache_dir=tmp_path / "cache") as client:
+        res = run_sdev_pretest_s0(
+            manifest_path=manifest,
+            b1_validation_json_path=b1_json,
+            output_pairs_parquet_path=None,
+            output_summary_json_path=summary_js,
+            client=client,
+            max_physical_pairs=2,
+            min_critical_cell_pairs=2,
+            m_t0=4,
+            n_mc=20,
+            n_boot=100,
+            run_sensitivity_matrix=False,
+            use_tess_point=False,
+            is_synthetic=True,
+            verbose=False,
+        )
+
+    att = res["selection_attrition"]
+    assert att["n_gaia_source_rows_scanned"] == 10
+    assert att["n_dropped_unreliable_g"] == 1
+    assert att["n_dropped_phot_g_n_obs_le_0"] == 1
+    assert att["n_pairs_dropped_missing_epoch_photometry"]["total"] == 1
+    assert att["n_pairs_dropped_missing_epoch_photometry"]["missing_fainter"] == 1
+    assert att["n_pairs_retained_base"] == 2
+    assert att["n_pairs_retained_oversampled_critical_cell"] == 1
+
+    # Pesos inversos: n_base_crit = 1, n_tot_crit = 2 -> w = 0.5
+    assert res["ipw_metadata"]["n_base_critical_cell"] == 1
+    assert res["ipw_metadata"]["n_oversampled_critical_cell"] == 1
+    assert res["ipw_metadata"]["critical_cell_sampling_weight"] == pytest.approx(0.5)
+    assert res["ipw_metadata"]["ipw_fallback_used"] is False
+    assert res["global_poststratified"]["n_clusters"] == 3
+    assert "scope_restricted_global_1sec" in res["scope_decision"]
+
+
+def test_synthetic_s0_sensitivity_matrix_18_specs_and_parquet_json(tmp_path: Path) -> None:
+    """Verifica las 18 specs (15 OAT + 3 estres) y corrida sintetica con 2 specs validando JSON/Parquet."""
+    from tess_gaia_attribution.diagnostics.s0_runner import build_default_s0_sensitivity_specs
+
+    specs = build_default_s0_sensitivity_specs(DEFAULT_PROVISIONAL_L1_NOISE)
+    assert len(specs) == 18
+    oat_specs = [s for s in specs if s["kind"] == "oat"]
+    stress_specs = [s for s in specs if s["kind"] == "stress_compound"]
+    assert len(oat_specs) == 15
+    assert len(stress_specs) == 3
+
+    assert {s["p_out"] for s in oat_specs if s["axis"] == "p_out"} == {0.03, 0.05}
+    assert {s["sigma_out"] for s in oat_specs if s["axis"] == "sigma_out"} == {0.05, 0.20}
+    assert {s["sigma_jit_inst"] for s in oat_specs if s["axis"] == "sigma_jit_inst"} == {0.002, 0.005, 0.010}
+    assert {s["sigma_act"] for s in oat_specs if s["axis"] == "sigma_act"} == {0.005, 0.010}
+    assert {s["delta_g"] for s in oat_specs if s["axis"] == "delta_g"} == {0.05, 0.10}
+    assert {s["rho"] for s in oat_specs if s["axis"] == "rho"} == {-0.7}
+    assert {s["sigma_p_1sec_d"] for s in oat_specs if s["axis"] == "sigma_p_1sec_d"} == {5.0e-4}
+    assert {s["period_d"] for s in oat_specs if s["axis"] == "period_d"} == {1.5, 7.0}
+    assert {s["delta_g"] for s in stress_specs} == {0.20, 0.10, 0.05}
+
+    manifest = _build_canonical_policy_a_manifest()
+    b1_json = tmp_path / "b1_valid.json"
+    b1_json.write_text(json.dumps(_build_synthetic_valid_b1_payload()), encoding="utf-8")
+    synth_tables = _build_synthetic_in_memory_dr4_tables()
+
+    pairs_pq = (tmp_path / "s0_sens_pairs.parquet") if _HAS_PYARROW else None
+    summary_js = tmp_path / "s0_sens_summary.json"
+    two_specs = [specs[0], specs[-1]]
+
+    with GaiaDR4VOParquetClient(synthetic_tables=synth_tables, cache_dir=tmp_path / "cache") as client:
+        res = run_sdev_pretest_s0(
+            manifest_path=manifest,
+            b1_validation_json_path=b1_json,
+            output_pairs_parquet_path=pairs_pq,
+            output_summary_json_path=summary_js,
+            client=client,
+            max_physical_pairs=2,
+            m_t0=4,
+            n_mc=20,
+            n_boot=100,
+            run_sensitivity_matrix=True,
+            sensitivity_specs=two_specs,
+            use_tess_point=False,
+            is_synthetic=True,
+            verbose=False,
+        )
+
+    assert set(res["sensitivity_matrix"].keys()) == {two_specs[0]["name"], two_specs[1]["name"]}
+    for key_req in (
+        "scope_decision",
+        "global_poststratified",
+        "by_separation_bin",
+        "by_galactic_lat",
+        "critical_cell_0p80_1p20_fainter_abs_b_ge_20",
+        "by_sector",
+        "by_cadence",
+        "by_ecliptic_lat_bin",
+        "by_window_class_pair",
+        "selection_attrition",
+        "prefix_10_11_traceability",
+        "poststratification_weights",
+        "sensitivity_matrix",
+        "manifest_sha256",
+        "partition_manifest_sha256",
+        "b1_frozen_rule_sha256",
+        "b1_rule_status",
+        "scope_restricted_to_multisector_or_wide",
+    ):
+        assert key_req in res
+
+    if pairs_pq is not None:
+        import pyarrow.parquet as pq
+
+        tbl = pq.read_table(pairs_pq)
+        cols = set(tbl.column_names)
+        for col_req in (
+            "window_class",
+            "ecliptic_lat_deg",
+            "sampling_weight",
+            "is_oversampled_critical_cell",
+            "is_cross_shard_pair",
+            "p_phase_ge_2",
+            "rate_pass_1sec",
+            "rate_pass_multisec",
+            "rate_pair_pass_any_1sec",
+            "rate_pair_pass_any_multisec",
+            "rate_pair_pass_both_1sec",
+            "rate_pair_pass_both_multisec",
+            "e_n_in_1sec_median",
+            "pi_det_1sec_median",
+            "e_n_in_multisec_median",
+            "pi_det_multisec_median",
+            "fail_frac_n_clean_1sec",
+            "fail_frac_b3_1sec",
+            "fail_frac_enin_1sec",
+            "fail_frac_pidet_1sec",
+        ):
+            assert col_req in cols

@@ -21,6 +21,7 @@ from tess_gaia_attribution.level1.likelihood import evaluate_level1_bf
 from tess_gaia_attribution.level1.scan_mask import (
     apply_scan_angle_mask,
     compute_geometric_scan_mask,
+    resolve_af_window_thresholds,
 )
 from tess_gaia_attribution.level1.templates import (
     EmpiricalFoldedTemplate,
@@ -384,3 +385,112 @@ def test_ephemeris_grid_conditional_bivariate_prior_matches_direct_mc() -> None:
     assert abs(bf_cond.ln_bf - bf_mc.ln_bf) < 0.15, (
         f"|ln_bf_cond ({bf_cond.ln_bf:.4f}) - ln_bf_mc ({bf_mc.ln_bf:.4f})| >= 0.15"
     )
+
+
+def test_af_window_class_exact_g13_boundary_and_asymmetric_pair() -> None:
+    """Verifica frontera exacta G = 13.0 (2D, 1.15\") vs G = 13.001 (1D, 0.80\") y par asimetrico."""
+    constants = C1Constants()
+
+    with pytest.raises(ValueError):
+        resolve_af_window_thresholds(float("nan"), constants)
+
+    # 1) Frontera exacta G = 13.0 -> 2D_G_le_13 vs G = 13.001 -> 1D_G_gt_13
+    wc_2d, al_2d, ac_2d, min_sep_2d = resolve_af_window_thresholds(13.0, constants)
+    assert wc_2d == "2D_G_le_13"
+    assert al_2d == pytest.approx(1.15)
+    assert ac_2d == pytest.approx(1.50)
+    assert min_sep_2d == pytest.approx(1.15)
+
+    wc_1d, al_1d, ac_1d, min_sep_1d = resolve_af_window_thresholds(13.001, constants)
+    assert wc_1d == "1D_G_gt_13"
+    assert al_1d == pytest.approx(0.80)
+    assert ac_1d == pytest.approx(1.50)
+    assert min_sep_1d == pytest.approx(0.80)
+
+    # Epoca sintetica con theta = 1.40", PA = 0, dpsi = arccos(1.00 / 1.40):
+    # Delta_AL = 1.00" in [0.80", 1.15") y Delta_AC = sqrt(1.40^2 - 1.00^2) = 0.9798" < 1.50":
+    # -> Enmascarada en G = 13.0 (2D), conservada en G = 13.001 (1D)
+    dpsi_test = float(np.arccos(1.00 / 1.40))
+    psi_vec = np.concatenate(([dpsi_test], np.zeros(14, dtype=np.float64)))
+    t_vec = np.linspace(2000.0, 2500.0, psi_vec.size)
+    sig_vec = np.full(psi_vec.size, 5.0, dtype=np.float64)
+    rej_vec = np.zeros(psi_vec.size, dtype=bool)
+    nb_1p4 = GaiaNeighbor("SYNTH_NB_1P4", sep_arcsec=1.40, pa_rad=0.0, g_mag=14.0, is_synthetic=True)
+
+    mask_g13 = compute_geometric_scan_mask(
+        t_vec, sig_vec, psi_vec, rej_vec, g_mag_star=13.0, neighbors=[nb_1p4], constants=constants
+    )
+    mask_g13001 = compute_geometric_scan_mask(
+        t_vec, sig_vec, psi_vec, rej_vec, g_mag_star=13.001, neighbors=[nb_1p4], constants=constants
+    )
+    assert mask_g13.window_class == "2D_G_le_13"
+    assert mask_g13.gaia_min_sep_applied_arcsec == pytest.approx(1.15)
+    assert bool(mask_g13.af_window_keep_mask[0]) is False
+    assert mask_g13.n_clean == 14
+    assert mask_g13.unresolved_gaia_pair is False
+
+    assert mask_g13001.window_class == "1D_G_gt_13"
+    assert mask_g13001.gaia_min_sep_applied_arcsec == pytest.approx(0.80)
+    assert bool(mask_g13001.af_window_keep_mask[0]) is True
+    assert mask_g13001.n_clean == 15
+    assert mask_g13001.unresolved_gaia_pair is False
+
+    # 2) Par sintetico asimetrico en theta = 1.00":
+    #    - brighter (G = 12.0 <= 13.0, ventana 2D): unresolved_gaia_pair = True y n_clean == 0
+    #    - fainter  (G = 13.5 > 13.0, ventana 1D): unresolved_gaia_pair = False con epocas limpias
+    n_ep = 24
+    t_asym = np.linspace(2100.0, 2700.0, n_ep)
+    sig_asym = np.full(n_ep, 6.0, dtype=np.float64)
+    rej_asym = np.zeros(n_ep, dtype=bool)
+    # 16 epocas casi alineadas con PA = 0 (Delta_AL = 1.00*cos(dpsi) >= 0.955" >= 0.80") + 8 ortogonales
+    psi_asym = np.concatenate(
+        (
+            np.linspace(-0.30, 0.30, 16),
+            np.linspace(0.45 * np.pi, 0.55 * np.pi, 8),
+        )
+    )
+
+    nb_fainter_for_brighter = GaiaNeighbor(
+        neighbor_id="SYNTH_ASYM_FAINTER",
+        sep_arcsec=1.00,
+        pa_rad=0.0,
+        g_mag=13.5,
+        is_synthetic=True,
+    )
+    nb_brighter_for_fainter = GaiaNeighbor(
+        neighbor_id="SYNTH_ASYM_BRIGHTER",
+        sep_arcsec=1.00,
+        pa_rad=np.pi,
+        g_mag=12.0,
+        is_synthetic=True,
+    )
+
+    res_brighter = compute_geometric_scan_mask(
+        time_d=t_asym,
+        sigma_e_s=sig_asym,
+        scan_angle_rad=psi_asym,
+        rejected_by_photometry=rej_asym,
+        g_mag_star=12.0,
+        neighbors=[nb_fainter_for_brighter],
+        constants=constants,
+    )
+    assert res_brighter.window_class == "2D_G_le_13"
+    assert res_brighter.gaia_min_sep_applied_arcsec == pytest.approx(1.15)
+    assert res_brighter.n_clean == 0
+    assert res_brighter.unresolved_gaia_pair is True
+    assert res_brighter.unresolved_neighbor_ids == ("SYNTH_ASYM_FAINTER",)
+
+    res_fainter = compute_geometric_scan_mask(
+        time_d=t_asym,
+        sigma_e_s=sig_asym,
+        scan_angle_rad=psi_asym,
+        rejected_by_photometry=rej_asym,
+        g_mag_star=13.5,
+        neighbors=[nb_brighter_for_fainter],
+        constants=constants,
+    )
+    assert res_fainter.window_class == "1D_G_gt_13"
+    assert res_fainter.gaia_min_sep_applied_arcsec == pytest.approx(0.80)
+    assert res_fainter.n_clean == 16
+    assert res_fainter.unresolved_gaia_pair is False
+    assert res_fainter.unresolved_neighbor_ids == ()

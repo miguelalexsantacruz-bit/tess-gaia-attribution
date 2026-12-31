@@ -34,12 +34,15 @@ class C1Constants:
     # Identificabilidad en Nivel 0 (Seccion 3.4)
     tess_degenerate_d2_max: float = 4.0
 
-    # Enmascaramiento por angulo de barrido Gaia DR4 banda G (Seccion 4.1)
+    # Enmascaramiento por angulo de barrido Gaia DR4 banda G (Seccion 4.1 y Tabla 6.1)
     scan_mask_max_sep_arcsec: float = 2.5
     scan_mask_neighbor_delta_g_max: float = 3.0
+    window_class_g_mag_boundary: float = 13.0
     al_mask_arcsec: float = 0.80
+    al_mask_2d_arcsec: float = 1.15
     ac_mask_arcsec: float = 1.50
     gaia_min_sep_arcsec: float = 0.80
+    gaia_min_sep_2d_arcsec: float = 1.15
     min_clean_epochs: int = 10
     harmonic_r_threshold: float = 0.35
     harmonic_p_threshold: float = 0.01
@@ -55,11 +58,18 @@ class C1Constants:
     open_world_delta_ln_l_min: float = 10.0
     high_ruwe_threshold: float = 1.4
 
-    # Pre-prueba S0 (Seccion 7.2)
+    # Pre-prueba S0 (Seccion 7.2 y Enmienda pre-implementacion 2026-12-28)
     s0_min_e_nin: float = 2.0
     s0_ref_depth: float = 0.20
     s0_min_power: float = 0.50
     s0_scope_fraction_floor: float = 0.05
+    s0_m_t0_phases: int = 16
+    s0_m_phase_grid: int = 50
+    s0_phase_hit_s_threshold: float = 0.5
+    s0_phase_hit_min_visits: int = 2
+    s0_bootstrap_resamples: int = 2000
+    s0_cross_shard_buffer_arcsec: float = 3.0
+    s0_critical_cell_min_pairs: int = 100
 
 
 @dataclass(frozen=True)

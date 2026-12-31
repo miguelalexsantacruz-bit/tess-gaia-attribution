@@ -26,6 +26,7 @@ from ..level0.likelihood import (
 )
 from ..level0.prf import PRFModel
 from ..level1.likelihood import Level1PrecomputedCurve
+from ..level1.scan_mask import resolve_af_window_thresholds
 from ..types import (
     CandidateStar,
     DifferentialImage,
@@ -308,7 +309,7 @@ def fuse_level0_level1(
         unresolved_pair[star.star_id] = bool(
             (curve is not None and curve.unresolved_gaia_pair)
             or (smask is not None and smask.unresolved_gaia_pair)
-            or (star.min_sep_arcsec < constants.gaia_min_sep_arcsec)
+            or (star.min_sep_arcsec < resolve_af_window_thresholds(star.g_mag, constants)[3])
         )
         phase_lost[star.star_id] = bool(curve is not None and curve.gaia_phase_lost)
 

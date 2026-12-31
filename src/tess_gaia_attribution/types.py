@@ -286,6 +286,8 @@ class ScanMaskResult:
     scan_angle_contaminated: bool = False
     max_abs_r_scan: float = 0.0
     min_harmonic_p_value: float = 1.0
+    window_class: str = "1D_G_gt_13"
+    gaia_min_sep_applied_arcsec: float = 0.80
 
 
 @dataclass(frozen=True)
@@ -503,3 +505,81 @@ class S0Summary:
     frac_pass_1sec: float
     frac_pass_multisec: float
     scope_restricted_to_multisector_or_wide: bool
+
+
+@dataclass(frozen=True)
+class S0ComponentMultiPhaseRecord:
+    """Evaluacion multi-fase sin flujos de un componente (`brighter` o `fainter`) en S0 (Seccion 7.2)."""
+
+    pair_id: str
+    star_id: str
+    neighbor_id: str
+    component_role: Literal["brighter", "fainter"]
+    sep_arcsec: Arcsec
+    g_mag_star: Mag
+    g_mag_neighbor: Mag
+    window_class: str
+    gaia_min_sep_applied_arcsec: Arcsec
+    n_total: int
+    n_valid_photometry: int
+    n_clean: int
+    unresolved_gaia_pair: bool
+    p_phase_ge_2: float
+    m_t0: int
+    t0_phases_btjd: BTJDArray
+    e_n_in_1sec_by_phase: np.ndarray
+    pi_det_1sec_by_phase: np.ndarray
+    passes_1sec_by_phase: np.ndarray
+    regime_b3_1sec_by_phase: np.ndarray
+    failure_1sec_by_phase: tuple[str, ...]
+    e_n_in_multisec_by_phase: np.ndarray
+    pi_det_multisec_by_phase: np.ndarray
+    passes_multisec_by_phase: np.ndarray
+    regime_b3_multisec_by_phase: np.ndarray
+    failure_multisec_by_phase: tuple[str, ...]
+    pass_rate_1sec: float
+    pass_rate_multisec: float
+    e_n_in_1sec_mean: float
+    e_n_in_1sec_median: float
+    pi_det_1sec_mean: float
+    pi_det_1sec_median: float
+    e_n_in_multisec_mean: float
+    e_n_in_multisec_median: float
+    pi_det_multisec_mean: float
+    pi_det_multisec_median: float
+    regime_b3_rate_1sec: float
+    regime_b3_rate_multisec: float
+    failure_fractions_1sec: dict[str, float]
+    failure_fractions_multisec: dict[str, float]
+    is_synthetic: bool = False
+
+
+@dataclass(frozen=True)
+class S0PhysicalPairMultiPhaseRecord:
+    """Evaluacion multi-fase pareada sin flujos de un par fisico (`brighter` + `fainter`) en S0."""
+
+    physical_pair_id: str
+    sep_arcsec: Arcsec
+    in_target_sep_band: bool
+    period_d: BTJDDays
+    duty_cycle: float
+    delta_g: float
+    m_t0: int
+    t0_phases_btjd: BTJDArray
+    brighter: S0ComponentMultiPhaseRecord
+    fainter: S0ComponentMultiPhaseRecord
+    pair_pass_any_1sec_by_phase: np.ndarray
+    pair_pass_both_1sec_by_phase: np.ndarray
+    pair_pass_any_multisec_by_phase: np.ndarray
+    pair_pass_both_multisec_by_phase: np.ndarray
+    pair_pass_any_1sec: float
+    pair_pass_both_1sec: float
+    brighter_pass_1sec: float
+    fainter_pass_1sec: float
+    n_comp_pass_1sec: float
+    pair_pass_any_multisec: float
+    pair_pass_both_multisec: float
+    brighter_pass_multisec: float
+    fainter_pass_multisec: float
+    n_comp_pass_multisec: float
+    is_synthetic: bool = False
