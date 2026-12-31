@@ -34,7 +34,7 @@ EXCLUDED_DIRS = {
     "dist",
     "build",
 }
-MAX_FILE_BYTES = 200_000
+MAX_FILE_BYTES = 300_000
 
 
 def resolve_python_executable() -> str:
@@ -113,7 +113,13 @@ def build_tree(root: Path) -> list[str]:
 
 def collect_source_files(root: Path) -> list[Path]:
     ordered: list[Path] = []
-    for fixed in ["pyproject.toml", "AGENTS.md", "tools/export_snapshot.py", "tools/verify_partition.py"]:
+    for fixed in [
+        "pyproject.toml",
+        "AGENTS.md",
+        "tools/export_snapshot.py",
+        "tools/verify_partition.py",
+        "tools/build_scal_split_manifest.py",
+    ]:
         path = root / fixed
         if path.exists():
             ordered.append(path)

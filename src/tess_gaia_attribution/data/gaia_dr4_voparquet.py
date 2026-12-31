@@ -28,6 +28,8 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
+from ..partitions import healpix_ang2pix_nest
+
 
 # ---------------------------------------------------------------------------
 # 1. Constantes verificadas del CDN de Gaia DR4 y guardias duras anti-flujos
@@ -1013,78 +1015,8 @@ def read_voparquet_columns(
 
 
 # ---------------------------------------------------------------------------
-# 3. HEALPix NESTED exacto en NumPy puro y cliente VOParquet CDN / Local
+# 3. HEALPix NESTED exacto en NumPy puro (reexportado desde ..partitions) y cliente VOParquet CDN / Local
 # ---------------------------------------------------------------------------
-
-
-def healpix_ang2pix_nest(
-    nside: int,
-    ra_deg: float | np.ndarray,
-    dec_deg: float | np.ndarray,
-) -> np.ndarray:
-    """Calcula el indice HEALPix NESTED ICRS (Gorski et al. 2005) en NumPy puro."""
-    ns = int(nside)
-    if ns < 1 or (ns & (ns - 1)) != 0:
-        raise ValueError(f"nside debe ser potencia de 2 >= 1, recibido {nside!r}.")
-
-    ra_arr = np.asarray(ra_deg, dtype=np.float64)
-    dec_arr = np.asarray(dec_deg, dtype=np.float64)
-    if ra_arr.shape != dec_arr.shape:
-        raise ValueError("ra_deg y dec_deg deben tener la misma forma.")
-
-    dec_rad = np.deg2rad(dec_arr)
-    z = np.sin(dec_rad)
-    abs_z = np.abs(z)
-    phi = np.mod(np.deg2rad(ra_arr), 2.0 * np.pi)
-    tt = phi / (0.5 * np.pi)  # [0, 4)
-
-    face_num = np.zeros(z.shape, dtype=np.int64)
-    ix = np.zeros(z.shape, dtype=np.int64)
-    iy = np.zeros(z.shape, dtype=np.int64)
-
-    eq_mask = abs_z <= (2.0 / 3.0)
-    if np.any(eq_mask):
-        tt_eq = tt[eq_mask]
-        z_eq = z[eq_mask]
-        temp1 = ns * (0.5 + tt_eq)
-        temp2 = ns * (0.75 * z_eq)
-        jp = np.floor(temp1 - temp2).astype(np.int64)
-        jm = np.floor(temp1 + temp2).astype(np.int64)
-        ifp = jp // ns
-        ifm = jm // ns
-        face_eq = np.where(
-            ifp == ifm,
-            ifp | 4,
-            np.where(ifp < ifm, ifp, ifm + 8),
-        )
-        face_num[eq_mask] = face_eq
-        ix[eq_mask] = jm & (ns - 1)
-        iy[eq_mask] = ns - (jp & (ns - 1)) - 1
-
-    pol_mask = ~eq_mask
-    if np.any(pol_mask):
-        tt_p = tt[pol_mask]
-        z_p = z[pol_mask]
-        dec_p = dec_rad[pol_mask]
-        ntt = np.minimum(np.floor(tt_p).astype(np.int64), 3)
-        tp = tt_p - ntt
-        # 1 - |sin(dec)| = cos^2(dec) / (1 + |sin(dec)|) evita cancelacion cerca de |dec|=90 deg
-        one_minus_abs_z = (np.cos(dec_p) ** 2) / (1.0 + np.abs(z_p))
-        tmp = ns * np.sqrt(3.0 * np.maximum(0.0, one_minus_abs_z))
-        jp_p = np.minimum(np.floor(tp * tmp).astype(np.int64), ns - 1)
-        jm_p = np.minimum(np.floor((1.0 - tp) * tmp).astype(np.int64), ns - 1)
-
-        north = z_p > 0.0
-        face_num[pol_mask] = np.where(north, ntt, ntt + 8)
-        ix[pol_mask] = np.where(north, ns - jm_p - 1, jp_p)
-        iy[pol_mask] = np.where(north, ns - jp_p - 1, jm_p)
-
-    ipf = np.zeros(z.shape, dtype=np.int64)
-    order = int(round(float(np.log2(ns))))
-    for b in range(order):
-        ipf |= (((ix >> b) & 1) << (2 * b)) | (((iy >> b) & 1) << (2 * b + 1))
-
-    return face_num * (ns * ns) + ipf
 
 
 def _select_overlapping_row_groups_by_source_id(
