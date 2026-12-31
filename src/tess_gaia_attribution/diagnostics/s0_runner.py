@@ -25,11 +25,16 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
+import shutil
+import subprocess
 from typing import Any
 
 import numpy as np
 from scipy.spatial import cKDTree
+from scipy.stats import norm as _scipy_norm
 
+from .. import __version__ as PACKAGE_VERSION
 from ..config import C1Constants, Level1NoiseParams
 from ..data.gaia_dr4_voparquet import (
     ALL_SOURCE_FLAGS_PREFIX,
@@ -39,12 +44,14 @@ from ..data.gaia_dr4_voparquet import (
     GAIA_SOURCE_PREFIX,
     GOLDEN_EPOCH_ASTROMETRY_PREFIX,
     GaiaDR4VOParquetClient,
+    HighBits15To31Accumulator,
     PhotometryRejectionRule,
     ScanLawIndex,
     _require_pyarrow,
     compute_pair_sep_and_pa_rad,
     concat_voparquet_tables,
     filter_table_by_source_ids,
+    get_column_raw_dtype_str,
     healpix_ang2pix_nest,
     map_dr4_rejected_by_photometry,
     normalize_epoch_photometry_table,
@@ -103,6 +110,19 @@ _OBLIQUITY_J2000_RAD: float = float(np.deg2rad(84381.406 / 3600.0))
 _PROC_SELF_STATUS: Path = Path("/proc/self/status")
 _BIT_INDICES_32: np.ndarray = np.arange(32, dtype=np.int64)
 _BIT_MASKS_32_COL: np.ndarray = (np.int64(1) << _BIT_INDICES_32)[:, None]
+_Z_CI95: float = float(_scipy_norm.ppf(0.975))
+_HEX64_RE = re.compile(r"[0-9a-fA-F]{64}")
+_INT_OPT_DEC_RE = re.compile(r"[+-]?\d+")
+_INT_OPT_HEX_RE = re.compile(r"[+-]?0[xX][0-9a-fA-F]+")
+_XML_VAR_KEYWORD_RE = re.compile(
+    r"\b(?:variab\w*|eclips\w*|astrophysical\s+var\w*)\b",
+    flags=re.IGNORECASE,
+)
+_XML_NEGATED_VAR_RE = re.compile(
+    r"\b(?:no|not|non|without|sin)\s*[-_]?\s*(?:variab\w*)\b",
+    flags=re.IGNORECASE,
+)
+_XML_BIT_NUM_RE = re.compile(r"\bbit[s]?\s*(\d{1,2})\b", flags=re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -970,6 +990,56 @@ def _safe_ratio(num: float, den: float) -> float | None:
     return val if np.isfinite(val) else None
 
 
+def _compute_rate_ratio_ci95(
+    k_var: int,
+    n_var: int,
+    k_const: int,
+    n_const: int,
+) -> tuple[float | None, float | None, float | None]:
+    """Calcula `(RR, ci95_low, ci95_high)` (`VAR / NON_VAR`) con IC 95% log-normal de Katz.
+
+    Aplica correccion Haldane-Anscombe `+0.5` sobre la tabla 2x2 solo cuando `k_var == 0`
+    o `k_const == 0` (con al menos un evento observado) y ambos denominadores `> 0`.
+    Devuelve `(None, None, None)` si falta denominador o si `k_var == 0` y `k_const == 0`.
+    """
+    nv = int(n_var)
+    nc = int(n_const)
+    kv = int(k_var)
+    kc = int(k_const)
+    if nv <= 0 or nc <= 0:
+        return None, None, None
+    if kv < 0 or kv > nv or kc < 0 or kc > nc:
+        raise ValueError(
+            f"Conteos invalidos en _compute_rate_ratio_ci95: "
+            f"k_var={kv}/{nv}, k_const={kc}/{nc}."
+        )
+    if kv == 0 and kc == 0:
+        return None, None, None
+
+    if kv == 0 or kc == 0:
+        kv_eff = float(kv) + 0.5
+        nv_eff = float(nv) + 1.0
+        kc_eff = float(kc) + 0.5
+        nc_eff = float(nc) + 1.0
+    else:
+        kv_eff = float(kv)
+        nv_eff = float(nv)
+        kc_eff = float(kc)
+        nc_eff = float(nc)
+
+    p_var = kv_eff / nv_eff
+    p_const = kc_eff / nc_eff
+    rr = float(p_var / p_const)
+    var_log_rr = max(
+        0.0,
+        (1.0 / kv_eff - 1.0 / nv_eff) + (1.0 / kc_eff - 1.0 / nc_eff),
+    )
+    se_log_rr = float(np.sqrt(var_log_rr))
+    ci_low = float(rr * np.exp(-_Z_CI95 * se_log_rr))
+    ci_high = float(rr * np.exp(_Z_CI95 * se_log_rr))
+    return rr, ci_low, ci_high
+
+
 def _audit_bitmask_column(
     flags_arr: np.ndarray,
     hard_invalid: np.ndarray,
@@ -995,10 +1065,16 @@ def _audit_bitmask_column(
         active = (flags_arr & mask_val) != 0
         n_act = int(np.sum(active))
         co_inv = int(np.sum(active & hard_invalid))
+        k_const = int(np.sum(active & is_constant_transit))
+        k_var = int(np.sum(active & is_variable_transit))
+        k_ecl = int(np.sum(active & is_eclipsing_transit))
         r_tot = (float(n_act) / float(n_tot)) if n_tot > 0 else 0.0
-        r_const = (float(np.sum(active & is_constant_transit)) / float(n_const)) if n_const > 0 else 0.0
-        r_var = (float(np.sum(active & is_variable_transit)) / float(n_var)) if n_var > 0 else 0.0
-        r_ecl = (float(np.sum(active & is_eclipsing_transit)) / float(n_ecl)) if n_ecl > 0 else 0.0
+        r_const = (float(k_const) / float(n_const)) if n_const > 0 else 0.0
+        r_var = (float(k_var) / float(n_var)) if n_var > 0 else 0.0
+        r_ecl = (float(k_ecl) / float(n_ecl)) if n_ecl > 0 else 0.0
+        rr_vc, ci_low_vc, ci_high_vc = _compute_rate_ratio_ci95(
+            k_var, n_var, k_const, n_const
+        )
         rows.append(
             {
                 "bit": bit,
@@ -1011,22 +1087,36 @@ def _audit_bitmask_column(
                 "rate_constant": r_const,
                 "rate_variable": r_var,
                 "rate_eclipsing": r_ecl,
-                "enrichment_var_over_const": _safe_ratio(r_var, r_const),
+                "enrichment_var_over_const": rr_vc,
+                "rr_var_over_const_ci95_low": ci_low_vc,
+                "rr_var_over_const_ci95_high": ci_high_vc,
                 "enrichment_ecl_over_const": _safe_ratio(r_ecl, r_const),
             }
         )
     return rows
 
 
-def _accounting_stats(diffs_list: Sequence[int]) -> dict[str, Any]:
-    if not diffs_list:
-        return {"n_sources": 0, "exact_match_fraction": 0.0, "median_abs_diff": None}
-    arr_d = np.asarray(diffs_list, dtype=np.float64)
+def _accounting_stats(signed_diffs_list: Sequence[int]) -> dict[str, Any]:
+    if not signed_diffs_list:
+        return {
+            "n_sources": 0,
+            "exact_match_fraction": 0.0,
+            "median_signed_diff": None,
+            "min_signed_diff": None,
+            "max_signed_diff": None,
+            "median_abs_diff": None,
+            "max_abs_diff": None,
+        }
+    arr_s = np.asarray(signed_diffs_list, dtype=np.float64)
+    arr_abs = np.abs(arr_s)
     return {
-        "n_sources": int(arr_d.size),
-        "exact_match_fraction": float(np.mean(arr_d == 0.0)),
-        "median_abs_diff": float(np.median(arr_d)),
-        "max_abs_diff": float(np.max(arr_d)),
+        "n_sources": int(arr_s.size),
+        "exact_match_fraction": float(np.mean(arr_s == 0.0)),
+        "median_signed_diff": float(np.median(arr_s)),
+        "min_signed_diff": float(np.min(arr_s)),
+        "max_signed_diff": float(np.max(arr_s)),
+        "median_abs_diff": float(np.median(arr_abs)),
+        "max_abs_diff": float(np.max(arr_abs)),
     }
 
 
@@ -1037,7 +1127,7 @@ def _compute_accounting_direct(
     asp_by_sid: Mapping[Any, tuple[int, int, int, int, int, bool]],
     sources: Iterable[Any],
 ) -> dict[str, Any]:
-    """Reconciliacion contable directa en memoria (referencia para pruebas de equivalencia)."""
+    """Reconciliacion contable directa en memoria con diferencias con signo."""
     sum_gnobs_by_sid: dict[Any, int] = {}
     n_val_tr_by_sid: dict[Any, int] = {}
     for sid_item, gn_val, inv_val in zip(
@@ -1051,17 +1141,22 @@ def _compute_accounting_direct(
         else:
             n_val_tr_by_sid.setdefault(sid_item, 0)
 
+    d_cal: list[int] = []
     d_sum: list[int] = []
     d_ntr: list[int] = []
     d_cu: list[int] = []
     d_cuo: list[int] = []
     for sid_item in sorted(sources):
         p_nobs, p_ncal, p_nunc, p_nout, _, _ = asp_by_sid[sid_item]
-        d_sum.append(abs(sum_gnobs_by_sid.get(sid_item, 0) - p_nobs))
-        d_ntr.append(abs(n_val_tr_by_sid.get(sid_item, 0) - p_nobs))
-        d_cu.append(abs(p_nobs - (p_ncal + p_nunc)))
-        d_cuo.append(abs(p_nobs - (p_ncal + p_nunc + p_nout)))
+        sum_gn = sum_gnobs_by_sid.get(sid_item, 0)
+        n_vtr = n_val_tr_by_sid.get(sid_item, 0)
+        d_cal.append(sum_gn - p_ncal)
+        d_sum.append(sum_gn - p_nobs)
+        d_ntr.append(n_vtr - p_nobs)
+        d_cu.append(p_nobs - (p_ncal + p_nunc))
+        d_cuo.append(p_nobs - (p_ncal + p_nunc + p_nout))
     return {
+        "sum_g_n_obs_vs_phot_g_n_cal": _accounting_stats(d_cal),
         "sum_g_n_obs_vs_phot_g_n_obs": _accounting_stats(d_sum),
         "n_valid_transits_vs_phot_g_n_obs": _accounting_stats(d_ntr),
         "phot_g_n_obs_vs_cal_plus_uncal": _accounting_stats(d_cu),
@@ -1123,21 +1218,27 @@ class _BitColumnStreamingAccumulator:
             mask_val = 1 << bit
             n_act = int(self.bit_active[bit])
             co_inv = int(self.bit_co_hard_invalid[bit])
+            k_const = int(self.bit_const[bit])
+            k_var = int(self.bit_var[bit])
+            k_ecl = int(self.bit_ecl[bit])
             r_tot = (float(n_act) / float(self.n_total)) if self.n_total > 0 else 0.0
             r_const = (
-                float(self.bit_const[bit]) / float(self.n_const)
+                float(k_const) / float(self.n_const)
                 if self.n_const > 0
                 else 0.0
             )
             r_var = (
-                float(self.bit_var[bit]) / float(self.n_var)
+                float(k_var) / float(self.n_var)
                 if self.n_var > 0
                 else 0.0
             )
             r_ecl = (
-                float(self.bit_ecl[bit]) / float(self.n_ecl)
+                float(k_ecl) / float(self.n_ecl)
                 if self.n_ecl > 0
                 else 0.0
+            )
+            rr_vc, ci_low_vc, ci_high_vc = _compute_rate_ratio_ci95(
+                k_var, self.n_var, k_const, self.n_const
             )
             rows.append(
                 {
@@ -1157,35 +1258,251 @@ class _BitColumnStreamingAccumulator:
                     "rate_constant": r_const,
                     "rate_variable": r_var,
                     "rate_eclipsing": r_ecl,
-                    "enrichment_var_over_const": _safe_ratio(r_var, r_const),
+                    "enrichment_var_over_const": rr_vc,
+                    "rr_var_over_const_ci95_low": ci_low_vc,
+                    "rr_var_over_const_ci95_high": ci_high_vc,
                     "enrichment_ecl_over_const": _safe_ratio(r_ecl, r_const),
                 }
             )
         return rows
 
 
+def _parse_int_opt(text: str) -> int | None:
+    s = text.strip()
+    if not s:
+        return None
+    if _INT_OPT_DEC_RE.fullmatch(s) is not None:
+        return int(s, 10)
+    if _INT_OPT_HEX_RE.fullmatch(s) is not None:
+        return int(s, 16)
+    return None
+
+
+def _extract_xml_variability_bits(
+    xml_descriptions: Mapping[str, Any] | None,
+    col_name: str,
+    audit_rows: Sequence[Mapping[str, Any]],
+) -> set[int]:
+    """Identifica bits 0..31 descritos explicitamente como variabilidad en XML ESA."""
+    if not isinstance(xml_descriptions, Mapping):
+        return set()
+    field_meta = xml_descriptions.get(col_name)
+    if not isinstance(field_meta, Mapping):
+        ep_xml = xml_descriptions.get("EpochPhotometry")
+        if isinstance(ep_xml, Mapping):
+            field_meta = ep_xml.get(col_name)
+    if not isinstance(field_meta, Mapping):
+        return set()
+
+    protected: set[int] = set()
+    found_specific_bits = False
+
+    raw_opts = field_meta.get("options", ())
+    opts = (
+        raw_opts
+        if isinstance(raw_opts, Sequence) and not isinstance(raw_opts, (str, bytes))
+        else ()
+    )
+    pos_opt_vals = [
+        pv
+        for opt in opts
+        if isinstance(opt, Mapping)
+        for pv in (_parse_int_opt(str(opt.get("value", ""))),)
+        if pv is not None and pv > 0
+    ]
+    options_are_bitmasks = (
+        len(pos_opt_vals) >= 2
+        and all((v & (v - 1)) == 0 for v in pos_opt_vals)
+        and max(pos_opt_vals) >= 32
+    )
+
+    for opt in opts:
+        if not isinstance(opt, Mapping):
+            continue
+        opt_name = str(opt.get("name", ""))
+        opt_val_s = str(opt.get("value", ""))
+        if (
+            _XML_VAR_KEYWORD_RE.search(opt_name) is None
+            or _XML_NEGATED_VAR_RE.search(opt_name) is not None
+        ):
+            continue
+        parsed_v = _parse_int_opt(opt_val_s)
+        if parsed_v is not None and parsed_v >= 0:
+            if options_are_bitmasks or (parsed_v >= 32 and (parsed_v & (parsed_v - 1)) == 0):
+                if parsed_v > 0 and (parsed_v & (parsed_v - 1)) == 0:
+                    b_idx = parsed_v.bit_length() - 1
+                    if 0 <= b_idx <= 31:
+                        protected.add(b_idx)
+                        found_specific_bits = True
+            elif 0 <= parsed_v <= 31:
+                protected.add(parsed_v)
+                found_specific_bits = True
+        for m_str in _XML_BIT_NUM_RE.findall(opt_name):
+            b_m = int(m_str)
+            if 0 <= b_m <= 31:
+                protected.add(b_m)
+                found_specific_bits = True
+
+    desc = str(field_meta.get("description", ""))
+    for clause in re.split(r"[;.\n]", desc):
+        if not clause.strip():
+            continue
+        for m_str in _XML_BIT_NUM_RE.findall(clause):
+            if 0 <= int(m_str) <= 31:
+                found_specific_bits = True
+        if (
+            _XML_VAR_KEYWORD_RE.search(clause) is not None
+            and _XML_NEGATED_VAR_RE.search(clause) is None
+        ):
+            for m_str in _XML_BIT_NUM_RE.findall(clause):
+                b_c = int(m_str)
+                if 0 <= b_c <= 31:
+                    protected.add(b_c)
+
+    if (
+        not protected
+        and not found_specific_bits
+        and _XML_VAR_KEYWORD_RE.search(desc) is not None
+        and _XML_NEGATED_VAR_RE.search(desc) is None
+    ):
+        for row in audit_rows:
+            if int(row.get("n_active", 0)) >= 1:
+                protected.add(int(row["bit"]))
+
+    return protected
+
+
+def propose_b1_rejection_rule_from_audit(
+    proc_audit: Sequence[Mapping[str, Any]],
+    acq_audit: Sequence[Mapping[str, Any]],
+    xml_descriptions: Mapping[str, Any] | None,
+    high_bits_diagnostics: Mapping[str, Any],
+) -> PhotometryRejectionRule:
+    """Propone `PhotometryRejectionRule` cuantitativa segun la Enmienda 2026-12-28."""
+
+    def _evaluate_column_audit(
+        audit_rows: Sequence[Mapping[str, Any]],
+        col_name: str,
+    ) -> tuple[int, tuple[int, ...]]:
+        xml_var_bits = _extract_xml_variability_bits(
+            xml_descriptions, col_name, audit_rows
+        )
+        reject_mask = 0
+        excluded_bits: list[int] = []
+        for row in audit_rows:
+            bit = int(row["bit"])
+            mask_val = int(row.get("bitmask_int", 1 << bit))
+            n_act = int(row.get("n_active", 0))
+            frac_inv = float(row.get("frac_hard_invalid_when_active", 0.0))
+            rr = row.get("enrichment_var_over_const")
+            ci_low = row.get("rr_var_over_const_ci95_low")
+            ci_high = row.get("rr_var_over_const_ci95_high")
+
+            is_stat_var = (
+                n_act >= 1
+                and rr is not None
+                and ci_low is not None
+                and float(rr) > 1.5
+                and float(ci_low) > 1.2
+            )
+            is_xml_var = bit in xml_var_bits
+            if is_stat_var or is_xml_var:
+                excluded_bits.append(bit)
+            elif (
+                n_act >= 1
+                and frac_inv > 0.10
+                and rr is not None
+                and ci_high is not None
+                and float(rr) <= 1.5
+                and float(ci_high) <= 2.0
+            ):
+                reject_mask |= mask_val
+        return reject_mask, tuple(sorted(set(excluded_bits)))
+
+    cand_proc_mask, excl_var_proc = _evaluate_column_audit(
+        proc_audit, "transit_proc_flags"
+    )
+    cand_acq_mask, excl_var_acq = _evaluate_column_audit(
+        acq_audit, "transit_acq_flags"
+    )
+    recommended_policy = high_bits_diagnostics["recommended_policy"]
+
+    return PhotometryRejectionRule(
+        rule_status="pending_human_review",
+        reject_transit_proc_bitmask=cand_proc_mask,
+        reject_transit_acq_bitmask=cand_acq_mask,
+        require_g_n_obs_gt_zero=True,
+        require_finite_time_and_positive_sigma=True,
+        excluded_variability_like_proc_bits=excl_var_proc,
+        excluded_variability_like_acq_bits=excl_var_acq,
+        notes=(
+            "Propuesta cuantitativa de Etapa B1(b) en S_cal (Enmienda 2026-12-28). "
+            "Requiere revision humana explicita antes de congelar."
+        ),
+        high_bits_15_31_policy=recommended_policy,
+    )
+
+
 class B1bStreamingAccumulator:
     """Acumulador streaming completo para Etapa B1(b) (banderas `0..31` + contabilidad por fuente)."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        xml_proc_field_meta: Mapping[str, Any] | str | None = None,
+    ) -> None:
         self.proc_acc = _BitColumnStreamingAccumulator()
         self.acq_acc = _BitColumnStreamingAccumulator()
         self.ccd_acc = _BitColumnStreamingAccumulator()
-        self.diff_by_sid: dict[Any, tuple[int, int, int, int]] = {}
+        self.high_bits_acc = HighBits15To31Accumulator(xml_field_meta=xml_proc_field_meta)
+        self.diff_by_sid: dict[Any, tuple[int, int, int, int, int]] = {}
         self.n_sources_audited: int = 0
+        self._counted_var_sids: set[Any] = set()
+        self._source_counts_by_phot_variable_flag: dict[str, int] = {}
+        self._source_counts_by_phot_variable_best_class: dict[str, int] = {}
+        self._transit_counts_by_phot_variable_flag: dict[str, int] = {}
+        self._transit_counts_by_phot_variable_best_class: dict[str, int] = {}
+
+    @property
+    def source_counts_by_phot_variable_flag(self) -> dict[str, int]:
+        return dict(sorted(self._source_counts_by_phot_variable_flag.items()))
+
+    @property
+    def source_counts_by_phot_variable_best_class(self) -> dict[str, int]:
+        return dict(sorted(self._source_counts_by_phot_variable_best_class.items()))
+
+    @property
+    def transit_counts_by_phot_variable_flag(self) -> dict[str, int]:
+        return dict(sorted(self._transit_counts_by_phot_variable_flag.items()))
+
+    @property
+    def transit_counts_by_phot_variable_best_class(self) -> dict[str, int]:
+        return dict(sorted(self._transit_counts_by_phot_variable_best_class.items()))
 
     def ingest_shard_epochs_and_finalize_sources(
         self,
-        epoch_chunks: Iterable[Mapping[str, np.ndarray]],
+        epoch_chunks: Iterable[Mapping[str, np.ndarray] | tuple[Mapping[str, np.ndarray], str]],
         asp_by_sid: Mapping[Any, tuple[int, int, int, int, int, bool]],
         asf_by_sid: Mapping[Any, tuple[str, str]],
+        *,
+        proc_raw_dtype: str | None = None,
     ) -> set[Any]:
         """Procesa los chunks de `EpochPhotometry` de un shard y cierra su contabilidad."""
         sum_gnobs_by_sid: dict[Any, int] = {}
         n_val_tr_by_sid: dict[Any, int] = {}
         seen_ep_sids: set[Any] = set()
 
-        for chunk in epoch_chunks:
+        for item in epoch_chunks:
+            if isinstance(item, tuple) and len(item) == 2:
+                chunk, chunk_proc_dtype = item
+            else:
+                chunk = item
+                chunk_proc_dtype = (
+                    proc_raw_dtype
+                    if proc_raw_dtype is not None
+                    else get_column_raw_dtype_str(chunk, "transit_proc_flags")
+                )
+
             ep_sid = chunk["source_id"]
             if ep_sid.size == 0:
                 continue
@@ -1202,12 +1519,19 @@ class B1bStreamingAccumulator:
             sub_sig = chunk["g_flux_error"][keep_mask]
             sub_nobs = chunk["g_n_obs"][keep_mask]
             sub_acq = chunk["transit_acq_flags"][keep_mask]
-            sub_proc = chunk["transit_proc_flags"][keep_mask]
+            sub_proc_raw = chunk["transit_proc_flags"][keep_mask]
             sub_ccd = (
                 chunk["phot_ccd_proc_flags"][keep_mask]
                 if "phot_ccd_proc_flags" in chunk
                 else np.zeros(sub_sid.size, dtype=np.int64)
             )
+
+            self.high_bits_acc.update(sub_proc_raw, chunk_proc_dtype)
+            sub_proc_i64 = np.asarray(sub_proc_raw, dtype=np.int64)
+            if np.any(sub_proc_i64 < 0):
+                sub_proc_bits = sub_proc_i64 & np.int64(0xFFFFFFFF)
+            else:
+                sub_proc_bits = sub_proc_i64
 
             hard_inv = (
                 (sub_nobs <= 0)
@@ -1223,6 +1547,12 @@ class B1bStreamingAccumulator:
 
             for i_t, sid_item in enumerate(sub_sid.tolist()):
                 vflag, vclass = asf_by_sid[sid_item]
+                self._transit_counts_by_phot_variable_flag[vflag] = (
+                    self._transit_counts_by_phot_variable_flag.get(vflag, 0) + 1
+                )
+                self._transit_counts_by_phot_variable_best_class[vclass] = (
+                    self._transit_counts_by_phot_variable_best_class.get(vclass, 0) + 1
+                )
                 vf_up = vflag.strip().upper()
                 if vf_up == "VARIABLE":
                     is_var[i_t] = True
@@ -1231,9 +1561,10 @@ class B1bStreamingAccumulator:
                 if "ECL" in vclass.upper():
                     is_ecl[i_t] = True
 
-            self.proc_acc.update(sub_proc, hard_inv, is_const, is_var, is_ecl)
+            self.proc_acc.update(sub_proc_bits, hard_inv, is_const, is_var, is_ecl)
             self.acq_acc.update(sub_acq, hard_inv, is_const, is_var, is_ecl)
-            self.ccd_acc.update(sub_ccd, hard_inv, is_const, is_var, is_ecl)
+            if "phot_ccd_proc_flags" in chunk:
+                self.ccd_acc.update(sub_ccd, hard_inv, is_const, is_var, is_ecl)
 
             for sid_item, gn_val, inv_val in zip(
                 sub_sid.tolist(), sub_nobs.tolist(), hard_inv.tolist()
@@ -1248,12 +1579,24 @@ class B1bStreamingAccumulator:
                     n_val_tr_by_sid.setdefault(sid_item, 0)
 
         for sid_item in sorted(seen_ep_sids):
+            if sid_item not in self._counted_var_sids:
+                self._counted_var_sids.add(sid_item)
+                vflag_s, vclass_s = asf_by_sid[sid_item]
+                self._source_counts_by_phot_variable_flag[vflag_s] = (
+                    self._source_counts_by_phot_variable_flag.get(vflag_s, 0) + 1
+                )
+                self._source_counts_by_phot_variable_best_class[vclass_s] = (
+                    self._source_counts_by_phot_variable_best_class.get(vclass_s, 0) + 1
+                )
             p_nobs, p_ncal, p_nunc, p_nout, _, _ = asp_by_sid[sid_item]
+            sum_gn = sum_gnobs_by_sid.get(sid_item, 0)
+            n_vtr = n_val_tr_by_sid.get(sid_item, 0)
             self.diff_by_sid[sid_item] = (
-                abs(sum_gnobs_by_sid.get(sid_item, 0) - p_nobs),
-                abs(n_val_tr_by_sid.get(sid_item, 0) - p_nobs),
-                abs(p_nobs - (p_ncal + p_nunc)),
-                abs(p_nobs - (p_ncal + p_nunc + p_nout)),
+                sum_gn - p_ncal,
+                sum_gn - p_nobs,
+                n_vtr - p_nobs,
+                p_nobs - (p_ncal + p_nunc),
+                p_nobs - (p_ncal + p_nunc + p_nout),
             )
 
         self.n_sources_audited = len(self.diff_by_sid)
@@ -1263,10 +1606,11 @@ class B1bStreamingAccumulator:
         # Orden global por source_id, identico al calculo directo en memoria
         ordered = [self.diff_by_sid[s] for s in sorted(self.diff_by_sid)]
         return {
-            "sum_g_n_obs_vs_phot_g_n_obs": _accounting_stats([d[0] for d in ordered]),
-            "n_valid_transits_vs_phot_g_n_obs": _accounting_stats([d[1] for d in ordered]),
-            "phot_g_n_obs_vs_cal_plus_uncal": _accounting_stats([d[2] for d in ordered]),
-            "phot_g_n_obs_vs_cal_uncal_outlier": _accounting_stats([d[3] for d in ordered]),
+            "sum_g_n_obs_vs_phot_g_n_cal": _accounting_stats([d[0] for d in ordered]),
+            "sum_g_n_obs_vs_phot_g_n_obs": _accounting_stats([d[1] for d in ordered]),
+            "n_valid_transits_vs_phot_g_n_obs": _accounting_stats([d[2] for d in ordered]),
+            "phot_g_n_obs_vs_cal_plus_uncal": _accounting_stats([d[3] for d in ordered]),
+            "phot_g_n_obs_vs_cal_uncal_outlier": _accounting_stats([d[4] for d in ordered]),
         }
 
 
@@ -1309,6 +1653,72 @@ def _confirm_bounded_unique_candidates(
     return confirmed
 
 
+def _detect_repo_git_provenance() -> tuple[str | None, bool | None]:
+    """Obtiene `(git_commit, git_dirty)` del repositorio local sin silenciar errores."""
+    repo_root = Path(__file__).resolve().parents[3]
+    if not (repo_root / ".git").exists():
+        return None, None
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return None, None
+    rev_proc = subprocess.run(
+        [git_bin, "rev-parse", "HEAD"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    st_proc = subprocess.run(
+        [git_bin, "status", "--porcelain"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    commit = rev_proc.stdout.strip() if rev_proc.returncode == 0 else ""
+    if not commit or st_proc.returncode != 0:
+        return None, None
+    return commit, bool(st_proc.stdout.strip())
+
+
+def _collect_runtime_provenance() -> dict[str, Any]:
+    """Captura metadatos de trazabilidad dura (`git_commit`, `git_dirty`, `package_version`)."""
+    git_commit, git_dirty = _detect_repo_git_provenance()
+    return {
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "package_version": PACKAGE_VERSION,
+    }
+
+
+def _compute_parallel_transport_improvement(
+    untrans_summary: Mapping[str, Any],
+    tp_summary: Mapping[str, Any],
+) -> dict[str, float | None]:
+    untrans_med = untrans_summary.get("median_abs_deg")
+    tp_med = tp_summary.get("median_abs_deg")
+    untrans_p99 = untrans_summary.get("p99_abs_deg")
+    tp_p99 = tp_summary.get("p99_abs_deg")
+    med_ratio = (
+        _safe_ratio(float(untrans_med), float(tp_med))
+        if (untrans_med is not None and tp_med is not None)
+        else None
+    )
+    p99_ratio = (
+        _safe_ratio(float(untrans_p99), float(tp_p99))
+        if (untrans_p99 is not None and tp_p99 is not None)
+        else None
+    )
+    return {
+        "median_ratio": med_ratio,
+        "p99_ratio": p99_ratio,
+    }
+
+
 def run_scal_b1_validation(
     manifest_path: Path | str | PartitionManifest,
     output_json_path: Path | str,
@@ -1319,9 +1729,11 @@ def run_scal_b1_validation(
     expected_manifest_sha256: str | None = EXPECTED_MANIFEST_SHA256,
     min_b1a_sources: int = 500,
     min_b1b_sources: int = 5000,
+    min_ccd_subsample_sources: int = 500,
     use_tess_point: bool | None = None,
     max_scan_gap_s: float = 60.0,
     max_fov_sep_deg: float = 1.0,
+    b1a_linked_artifact_path: Path | str | None = None,
     is_synthetic: bool = False,
     verbose: bool = True,
 ) -> dict[str, Any]:
@@ -1332,11 +1744,14 @@ def run_scal_b1_validation(
     """
     if min_b1a_sources < 1 or min_b1b_sources < 1:
         raise ValueError("min_b1a_sources y min_b1b_sources deben ser >= 1.")
+    if min_ccd_subsample_sources < 1:
+        raise ValueError("min_ccd_subsample_sources debe ser >= 1.")
 
     manifest = load_and_verify_partition_manifest(
         manifest_path,
         expected_sha256=expected_manifest_sha256,
     )
+    manifest_sha = manifest.compute_sha256()
     out_path = Path(output_json_path)
     resolved_cache = Path(cache_dir) if cache_dir is not None else (out_path.parent / "cache")
 
@@ -1359,487 +1774,546 @@ def run_scal_b1_validation(
             f"Filtro S_cal inicializado (active_tess_point={scal_filter.active_tess_point}).",
         )
 
-        scan_cache_file = resolved_cache / "commanded_scan_law_index.npz"
-        _log_progress(verbose, "ScanLaw", f"Cargando CommandedScanLaw (cache={scan_cache_file}).")
-        scan_law_index, ne_report = load_or_build_scan_law(
-            active_client,
-            cache_path=scan_cache_file,
-            verify_ne=True,
-        )
-        _log_progress(
-            verbose,
-            "ScanLaw",
-            f"ScanLaw lista: N_fov1={scan_law_index.bjd_fov1.size}, "
-            f"angles_dtype={scan_law_index.ra_fov1_deg.dtype}, "
-            f"ne_ok={ne_report.get('is_ne_convention')}.",
-        )
-
-        # -------------------------------------------------------------------
-        # B1(a): Cruce (source_id, transit_id) GoldenSample <-> EpochPhotometry
-        # -------------------------------------------------------------------
-        b1a_target_total = (
-            int(min_b1a_sources)
-            if is_synthetic
-            else int(np.ceil(1.10 * float(min_b1a_sources)))
-        )
-        quota_high_dec = max(1, b1a_target_total // 2)
-        quota_low_dec = max(1, b1a_target_total - quota_high_dec)
-
-        golden_records: dict[tuple[Any, int], tuple[float, float, float, float, float]] = {}
-        confirmed_high_sids: set[Any] = set()
-        confirmed_low_sids: set[Any] = set()
-        rejected_b1a_sids: set[Any] = set()
-        golden_ref_keys_by_sid: dict[Any, str] = {}
-        synthetic_overflow_pool: list[tuple[str, Any, float, float]] = []
-
-        golden_cols = (
-            "source_id",
-            "transit_id",
-            "ra0",
-            "dec0",
-            "obs_time_tcb",
-            "obs_time_bary_corr",
-            "scan_pos_angle",
-        )
-
-        def _store_golden_subset(sub_tbl: Any, psa_unit: str) -> None:
-            if sub_tbl.num_rows == 0:
-                return
-            norm_g = normalize_golden_epoch_astrometry_table(
-                sub_tbl,
-                scan_pos_angle_unit=psa_unit,
+        if b1a_linked_artifact_path is not None:
+            linked_p = Path(b1a_linked_artifact_path)
+            if not linked_p.exists():
+                raise FileNotFoundError(
+                    f"Artefacto B1(a) enlazado no existe: {linked_p}."
+                )
+            linked_bytes = linked_p.read_bytes()
+            linked_payload = json.loads(linked_bytes.decode("utf-8"))
+            if linked_payload.get("b1a_passed") is not True:
+                raise ValueError(
+                    "Artefacto B1(a) enlazado rechazado: se exige b1a_passed is True."
+                )
+            linked_msha = linked_payload.get("manifest_sha256")
+            if linked_msha != manifest_sha:
+                raise ValueError(
+                    f"Artefacto B1(a) enlazado rechazado: manifest_sha256 ({linked_msha!r}) "
+                    f"no coincide con el manifiesto activo ({manifest_sha!r})."
+                )
+            raw_b1a_metrics = linked_payload.get("b1a_metrics")
+            if not isinstance(raw_b1a_metrics, Mapping):
+                raise ValueError(
+                    "Artefacto B1(a) enlazado rechazado: 'b1a_metrics' ausente o invalido."
+                )
+            b1a_source_mode = "linked_artifact"
+            b1a_artifact_sha256: str | None = hashlib.sha256(linked_bytes).hexdigest()
+            b1a_passed = True
+            b1a_metrics_out: dict[str, Any] = dict(raw_b1a_metrics)
+            _log_progress(
+                verbose,
+                "B1a-linked",
+                f"Reutilizando artefacto B1(a) verificado ({linked_p.name}, sha256={b1a_artifact_sha256[:12]}...).",
             )
-            for idx in range(norm_g["source_id"].size):
-                sid_v = norm_g["source_id"][idx].item()
-                tid_v = int(norm_g["transit_id"][idx])
-                golden_records[(sid_v, tid_v)] = (
-                    float(norm_g["ra0_deg"][idx]),
-                    float(norm_g["dec0_deg"][idx]),
-                    float(norm_g["obs_time_tcb_mean_ns"][idx]),
-                    float(norm_g["obs_time_bary_corr_mean_ns"][idx]),
-                    float(norm_g["scan_pos_angle_rad"][idx]),
-                )
-            del norm_g
-
-        def _scan_golden_shard_for_quotas(
-            g_key: str,
-            target_high_total: int,
-            target_low_total: int,
-            record_overflow: bool,
-        ) -> None:
-            _, g_xml = active_client.inspect_schema_and_xml(g_key)
-            psa_unit = g_xml.get("scan_pos_angle", {}).get("unit", "")
-            shard_confirmed: set[Any] = set()
-            last_rg = -1
-            early_stopped = False
-
-            rg_iter = active_client.iter_row_groups(g_key, golden_cols)
-            try:
-                for rg_idx, _, rg_tbl in rg_iter:
-                    last_rg = rg_idx
-                    if rg_tbl.num_rows == 0:
-                        del rg_tbl
-                        continue
-
-                    sid_col_np = rg_tbl["source_id"].to_numpy(zero_copy_only=False)
-                    ra_col_np = _to_f64_clean(rg_tbl["ra0"])
-                    dec_col_np = _to_f64_clean(rg_tbl["dec0"])
-
-                    rem_hi = target_high_total - len(confirmed_high_sids)
-                    rem_lo = target_low_total - len(confirmed_low_sids)
-                    hi_cands: list[Any] = []
-                    lo_cands: list[Any] = []
-
-                    if rem_hi > 0 or rem_lo > 0 or record_overflow:
-                        corr_m = scal_filter.corridor_mask(ra_col_np, dec_col_np)
-                        if np.any(corr_m):
-                            c_sids = sid_col_np[corr_m]
-                            c_ras = ra_col_np[corr_m]
-                            c_decs = dec_col_np[corr_m]
-                            _, first_idx = np.unique(c_sids, return_index=True)
-                            first_idx = np.sort(first_idx)
-
-                            hi_ras: list[float] = []
-                            hi_decs: list[float] = []
-                            lo_ras: list[float] = []
-                            lo_decs: list[float] = []
-
-                            known = confirmed_high_sids | confirmed_low_sids | rejected_b1a_sids
-                            for u_i in first_idx.tolist():
-                                sid_u = c_sids[u_i].item()
-                                if sid_u in known:
-                                    continue
-                                ra_u = float(c_ras[u_i])
-                                dec_u = float(c_decs[u_i])
-                                if abs(dec_u) > 60.0:
-                                    hi_cands.append(sid_u)
-                                    hi_ras.append(ra_u)
-                                    hi_decs.append(dec_u)
-                                else:
-                                    lo_cands.append(sid_u)
-                                    lo_ras.append(ra_u)
-                                    lo_decs.append(dec_u)
-
-                            if rem_hi > 0 and hi_cands:
-                                new_hi = _confirm_bounded_unique_candidates(
-                                    hi_cands,
-                                    np.asarray(hi_ras, dtype=np.float64),
-                                    np.asarray(hi_decs, dtype=np.float64),
-                                    rem_hi,
-                                    scal_filter,
-                                    rejected_b1a_sids,
-                                )
-                                confirmed_high_sids.update(new_hi)
-                                shard_confirmed.update(new_hi)
-                                for s_new in new_hi:
-                                    golden_ref_keys_by_sid.setdefault(s_new, g_key)
-
-                            if record_overflow and hi_cands:
-                                for s_ov, r_ov, d_ov in zip(hi_cands, hi_ras, hi_decs):
-                                    if (
-                                        s_ov not in confirmed_high_sids
-                                        and s_ov not in rejected_b1a_sids
-                                    ):
-                                        synthetic_overflow_pool.append((g_key, s_ov, r_ov, d_ov))
-
-                            if rem_lo > 0 and lo_cands:
-                                new_lo = _confirm_bounded_unique_candidates(
-                                    lo_cands,
-                                    np.asarray(lo_ras, dtype=np.float64),
-                                    np.asarray(lo_decs, dtype=np.float64),
-                                    rem_lo,
-                                    scal_filter,
-                                    rejected_b1a_sids,
-                                )
-                                confirmed_low_sids.update(new_lo)
-                                shard_confirmed.update(new_lo)
-                                for s_new in new_lo:
-                                    golden_ref_keys_by_sid.setdefault(s_new, g_key)
-
-                            if record_overflow and lo_cands:
-                                for s_ov, r_ov, d_ov in zip(lo_cands, lo_ras, lo_decs):
-                                    if (
-                                        s_ov not in confirmed_low_sids
-                                        and s_ov not in rejected_b1a_sids
-                                    ):
-                                        synthetic_overflow_pool.append((g_key, s_ov, r_ov, d_ov))
-
-                    # Retener TODOS los transitos en este row-group de estrellas ya confirmadas
-                    active_wanted = shard_confirmed | (
-                        (confirmed_high_sids | confirmed_low_sids)
-                        & set(np.unique(sid_col_np).tolist())
-                    )
-                    if active_wanted:
-                        wanted_arr = np.asarray(sorted(active_wanted))
-                        sub_rg = filter_table_by_source_ids(rg_tbl, wanted_arr)
-                        _store_golden_subset(sub_rg, psa_unit)
-                        del sub_rg
-                    del rg_tbl
-
-                    rem_hi_after = target_high_total - len(confirmed_high_sids)
-                    rem_lo_after = target_low_total - len(confirmed_low_sids)
-                    both_filled = rem_hi_after <= 0 and rem_lo_after <= 0
-                    stratum_saturated = bool(shard_confirmed) and (
-                        (rem_hi_after <= 0 and len(lo_cands) == 0)
-                        or (rem_lo_after <= 0 and len(hi_cands) == 0)
-                    )
-                    if both_filled or (not record_overflow and stratum_saturated):
-                        early_stopped = True
-                        break
-            finally:
-                rg_iter.close()
-
-            # Recoger transitos restantes de shard_confirmed en row-groups posteriores con poda min/max
-            if early_stopped and shard_confirmed and last_rg >= 0:
-                tail_arr = np.asarray(sorted(shard_confirmed))
-                tail_iter = active_client.iter_row_groups(
-                    g_key,
-                    golden_cols,
-                    target_source_ids=tail_arr,
-                    start_row_group=last_rg + 1,
-                )
-                try:
-                    for _, _, tail_tbl in tail_iter:
-                        _store_golden_subset(tail_tbl, psa_unit)
-                        del tail_tbl
-                finally:
-                    tail_iter.close()
-
-        for g_key in _iter_partition_shard_keys(
-            active_client,
-            GOLDEN_EPOCH_ASTROMETRY_PREFIX,
-            scal_filter,
-            stratify_by="high_dec",
-        ):
-            if (
-                len(confirmed_high_sids) >= quota_high_dec
-                and len(confirmed_low_sids) >= quota_low_dec
-            ):
-                break
-            _scan_golden_shard_for_quotas(
-                g_key,
-                quota_high_dec,
-                quota_low_dec,
-                record_overflow=bool(is_synthetic),
+        else:
+            b1a_source_mode = "rerun"
+            b1a_artifact_sha256 = None
+            scan_cache_file = resolved_cache / "commanded_scan_law_index.npz"
+            _log_progress(verbose, "ScanLaw", f"Cargando CommandedScanLaw (cache={scan_cache_file}).")
+            scan_law_index, ne_report = load_or_build_scan_law(
+                active_client,
+                cache_path=scan_cache_file,
+                verify_ne=True,
             )
             _log_progress(
                 verbose,
-                "B1a",
-                f"Shard {Path(g_key).name}: high_dec={len(confirmed_high_sids)}/{quota_high_dec}, "
-                f"low_dec={len(confirmed_low_sids)}/{quota_low_dec}, "
-                f"transitos={len(golden_records)}.",
+                "ScanLaw",
+                f"ScanLaw lista: N_fov1={scan_law_index.bjd_fov1.size}, "
+                f"angles_dtype={scan_law_index.ra_fov1_deg.dtype}, "
+                f"ne_ok={ne_report.get('is_ne_convention')}.",
             )
 
-        # En modo SINTETICO con un solo estrato poblado, completar min_b1a_sources sin exigir ambos
-        total_b1a_selected = len(confirmed_high_sids) + len(confirmed_low_sids)
-        if is_synthetic and total_b1a_selected < int(min_b1a_sources) and synthetic_overflow_pool:
-            rem_syn = int(min_b1a_sources) - total_b1a_selected
-            ov_by_key: dict[str, list[tuple[Any, float, float]]] = {}
-            seen_ov: set[Any] = set()
-            for gk_ov, s_ov, r_ov, d_ov in synthetic_overflow_pool:
-                if (
-                    s_ov in seen_ov
-                    or s_ov in confirmed_high_sids
-                    or s_ov in confirmed_low_sids
-                    or s_ov in rejected_b1a_sids
-                ):
-                    continue
-                seen_ov.add(s_ov)
-                ov_by_key.setdefault(gk_ov, []).append((s_ov, r_ov, d_ov))
+            # -------------------------------------------------------------------
+            # B1(a): Cruce (source_id, transit_id) GoldenSample <-> EpochPhotometry
+            # -------------------------------------------------------------------
+            b1a_target_total = (
+                int(min_b1a_sources)
+                if is_synthetic
+                else int(np.ceil(1.10 * float(min_b1a_sources)))
+            )
+            quota_high_dec = max(1, b1a_target_total // 2)
+            quota_low_dec = max(1, b1a_target_total - quota_high_dec)
 
-            for gk_ov, items_ov in ov_by_key.items():
-                if rem_syn <= 0:
-                    break
-                c_sids_ov = [it[0] for it in items_ov]
-                c_ras_ov = np.asarray([it[1] for it in items_ov], dtype=np.float64)
-                c_decs_ov = np.asarray([it[2] for it in items_ov], dtype=np.float64)
-                added_ov = _confirm_bounded_unique_candidates(
-                    c_sids_ov,
-                    c_ras_ov,
-                    c_decs_ov,
-                    rem_syn,
-                    scal_filter,
-                    rejected_b1a_sids,
+            golden_records: dict[tuple[Any, int], tuple[float, float, float, float, float]] = {}
+            confirmed_high_sids: set[Any] = set()
+            confirmed_low_sids: set[Any] = set()
+            rejected_b1a_sids: set[Any] = set()
+            golden_ref_keys_by_sid: dict[Any, str] = {}
+            synthetic_overflow_pool: list[tuple[str, Any, float, float]] = []
+
+            golden_cols = (
+                "source_id",
+                "transit_id",
+                "ra0",
+                "dec0",
+                "obs_time_tcb",
+                "obs_time_bary_corr",
+                "scan_pos_angle",
+            )
+
+            def _store_golden_subset(sub_tbl: Any, psa_unit: str) -> None:
+                if sub_tbl.num_rows == 0:
+                    return
+                norm_g = normalize_golden_epoch_astrometry_table(
+                    sub_tbl,
+                    scan_pos_angle_unit=psa_unit,
                 )
-                if not added_ov:
-                    continue
-                rem_syn -= len(added_ov)
-                for s_add in added_ov:
-                    golden_ref_keys_by_sid.setdefault(s_add, gk_ov)
-                    idx_add = c_sids_ov.index(s_add)
-                    if abs(float(c_decs_ov[idx_add])) > 60.0:
-                        confirmed_high_sids.add(s_add)
-                    else:
-                        confirmed_low_sids.add(s_add)
-                _, g_xml_ov = active_client.inspect_schema_and_xml(gk_ov)
-                psa_u_ov = g_xml_ov.get("scan_pos_angle", {}).get("unit", "")
-                add_arr = np.asarray(sorted(added_ov))
-                for _, _, rg_ov in active_client.iter_row_groups(
-                    gk_ov, golden_cols, target_source_ids=add_arr
-                ):
-                    if rg_ov.num_rows > 0:
-                        ng_ov = normalize_golden_epoch_astrometry_table(
-                            rg_ov, scan_pos_angle_unit=psa_u_ov
+                for idx in range(norm_g["source_id"].size):
+                    sid_v = norm_g["source_id"][idx].item()
+                    tid_v = int(norm_g["transit_id"][idx])
+                    golden_records[(sid_v, tid_v)] = (
+                        float(norm_g["ra0_deg"][idx]),
+                        float(norm_g["dec0_deg"][idx]),
+                        float(norm_g["obs_time_tcb_mean_ns"][idx]),
+                        float(norm_g["obs_time_bary_corr_mean_ns"][idx]),
+                        float(norm_g["scan_pos_angle_rad"][idx]),
+                    )
+                del norm_g
+
+            def _scan_golden_shard_for_quotas(
+                g_key: str,
+                target_high_total: int,
+                target_low_total: int,
+                record_overflow: bool,
+            ) -> None:
+                _, g_xml = active_client.inspect_schema_and_xml(g_key)
+                psa_unit = g_xml.get("scan_pos_angle", {}).get("unit", "")
+                shard_confirmed: set[Any] = set()
+                last_rg = -1
+                early_stopped = False
+
+                rg_iter = active_client.iter_row_groups(g_key, golden_cols)
+                try:
+                    for rg_idx, _, rg_tbl in rg_iter:
+                        last_rg = rg_idx
+                        if rg_tbl.num_rows == 0:
+                            del rg_tbl
+                            continue
+
+                        sid_col_np = rg_tbl["source_id"].to_numpy(zero_copy_only=False)
+                        ra_col_np = _to_f64_clean(rg_tbl["ra0"])
+                        dec_col_np = _to_f64_clean(rg_tbl["dec0"])
+
+                        rem_hi = target_high_total - len(confirmed_high_sids)
+                        rem_lo = target_low_total - len(confirmed_low_sids)
+                        hi_cands: list[Any] = []
+                        lo_cands: list[Any] = []
+
+                        if rem_hi > 0 or rem_lo > 0 or record_overflow:
+                            corr_m = scal_filter.corridor_mask(ra_col_np, dec_col_np)
+                            if np.any(corr_m):
+                                c_sids = sid_col_np[corr_m]
+                                c_ras = ra_col_np[corr_m]
+                                c_decs = dec_col_np[corr_m]
+                                _, first_idx = np.unique(c_sids, return_index=True)
+                                first_idx = np.sort(first_idx)
+
+                                hi_ras: list[float] = []
+                                hi_decs: list[float] = []
+                                lo_ras: list[float] = []
+                                lo_decs: list[float] = []
+
+                                known = confirmed_high_sids | confirmed_low_sids | rejected_b1a_sids
+                                for u_i in first_idx.tolist():
+                                    sid_u = c_sids[u_i].item()
+                                    if sid_u in known:
+                                        continue
+                                    ra_u = float(c_ras[u_i])
+                                    dec_u = float(c_decs[u_i])
+                                    if abs(dec_u) > 60.0:
+                                        hi_cands.append(sid_u)
+                                        hi_ras.append(ra_u)
+                                        hi_decs.append(dec_u)
+                                    else:
+                                        lo_cands.append(sid_u)
+                                        lo_ras.append(ra_u)
+                                        lo_decs.append(dec_u)
+
+                                if rem_hi > 0 and hi_cands:
+                                    new_hi = _confirm_bounded_unique_candidates(
+                                        hi_cands,
+                                        np.asarray(hi_ras, dtype=np.float64),
+                                        np.asarray(hi_decs, dtype=np.float64),
+                                        rem_hi,
+                                        scal_filter,
+                                        rejected_b1a_sids,
+                                    )
+                                    confirmed_high_sids.update(new_hi)
+                                    shard_confirmed.update(new_hi)
+                                    for s_new in new_hi:
+                                        golden_ref_keys_by_sid.setdefault(s_new, g_key)
+
+                                if record_overflow and hi_cands:
+                                    for s_ov, r_ov, d_ov in zip(hi_cands, hi_ras, hi_decs):
+                                        if (
+                                            s_ov not in confirmed_high_sids
+                                            and s_ov not in rejected_b1a_sids
+                                        ):
+                                            synthetic_overflow_pool.append((g_key, s_ov, r_ov, d_ov))
+
+                                if rem_lo > 0 and lo_cands:
+                                    new_lo = _confirm_bounded_unique_candidates(
+                                        lo_cands,
+                                        np.asarray(lo_ras, dtype=np.float64),
+                                        np.asarray(lo_decs, dtype=np.float64),
+                                        rem_lo,
+                                        scal_filter,
+                                        rejected_b1a_sids,
+                                    )
+                                    confirmed_low_sids.update(new_lo)
+                                    shard_confirmed.update(new_lo)
+                                    for s_new in new_lo:
+                                        golden_ref_keys_by_sid.setdefault(s_new, g_key)
+
+                                if record_overflow and lo_cands:
+                                    for s_ov, r_ov, d_ov in zip(lo_cands, lo_ras, lo_decs):
+                                        if (
+                                            s_ov not in confirmed_low_sids
+                                            and s_ov not in rejected_b1a_sids
+                                        ):
+                                            synthetic_overflow_pool.append((g_key, s_ov, r_ov, d_ov))
+
+                        # Retener TODOS los transitos en este row-group de estrellas ya confirmadas
+                        active_wanted = shard_confirmed | (
+                            (confirmed_high_sids | confirmed_low_sids)
+                            & set(np.unique(sid_col_np).tolist())
                         )
-                        for idx in range(ng_ov["source_id"].size):
-                            golden_records[
-                                (ng_ov["source_id"][idx].item(), int(ng_ov["transit_id"][idx]))
-                            ] = (
-                                float(ng_ov["ra0_deg"][idx]),
-                                float(ng_ov["dec0_deg"][idx]),
-                                float(ng_ov["obs_time_tcb_mean_ns"][idx]),
-                                float(ng_ov["obs_time_bary_corr_mean_ns"][idx]),
-                                float(ng_ov["scan_pos_angle_rad"][idx]),
-                            )
-                        del ng_ov
-                    del rg_ov
+                        if active_wanted:
+                            wanted_arr = np.asarray(sorted(active_wanted))
+                            sub_rg = filter_table_by_source_ids(rg_tbl, wanted_arr)
+                            _store_golden_subset(sub_rg, psa_unit)
+                            del sub_rg
+                        del rg_tbl
 
-        golden_sources_count = len(confirmed_high_sids) + len(confirmed_low_sids)
-        del synthetic_overflow_pool, rejected_b1a_sids
+                        rem_hi_after = target_high_total - len(confirmed_high_sids)
+                        rem_lo_after = target_low_total - len(confirmed_low_sids)
+                        both_filled = rem_hi_after <= 0 and rem_lo_after <= 0
+                        stratum_saturated = bool(shard_confirmed) and (
+                            (rem_hi_after <= 0 and len(lo_cands) == 0)
+                            or (rem_lo_after <= 0 and len(hi_cands) == 0)
+                        )
+                        if both_filled or (not record_overflow and stratum_saturated):
+                            early_stopped = True
+                            break
+                finally:
+                    rg_iter.close()
 
-        # Agrupar source_id de GoldenSample por shard de EpochPhotometry correspondiente
-        ep_keys_to_sids: dict[str, list[Any]] = {}
-        all_ep_regions = active_client.list_product_regions(EPOCH_PHOTOMETRY_PREFIX)
-        ep_nside: int | None = None
-        for order in range(0, 7):
-            if len(all_ep_regions) == 12 * (4 ** order):
-                ep_nside = 1 << order
-                break
+                # Recoger transitos restantes de shard_confirmed en row-groups posteriores con poda min/max
+                if early_stopped and shard_confirmed and last_rg >= 0:
+                    tail_arr = np.asarray(sorted(shard_confirmed))
+                    tail_iter = active_client.iter_row_groups(
+                        g_key,
+                        golden_cols,
+                        target_source_ids=tail_arr,
+                        start_row_group=last_rg + 1,
+                    )
+                    try:
+                        for _, _, tail_tbl in tail_iter:
+                            _store_golden_subset(tail_tbl, psa_unit)
+                            del tail_tbl
+                    finally:
+                        tail_iter.close()
 
-        for sid_v, ref_g_key in golden_ref_keys_by_sid.items():
-            comp_keys = active_client.find_companion_keys(EPOCH_PHOTOMETRY_PREFIX, ref_g_key)
-            if not comp_keys and ep_nside is not None and isinstance(sid_v, int):
-                order_k = int(round(float(np.log2(ep_nside))))
-                rid_guess = int(sid_v) >> (35 + 2 * (12 - order_k))
-                comp_keys = active_client.list_parquet_keys(
-                    f"{EPOCH_PHOTOMETRY_PREFIX}region={rid_guess:03d}/"
-                )
-            for ck in comp_keys:
-                ep_keys_to_sids.setdefault(ck, []).append(sid_v)
-
-        joined_sids: set[Any] = set()
-        j_g_obs_time: list[float] = []
-        j_ra0: list[float] = []
-        j_dec0: list[float] = []
-        j_tcb_ns: list[float] = []
-        j_bary_ns: list[float] = []
-        j_psa_rad: list[float] = []
-
-        b1a_ep_cols = (
-            "source_id",
-            "transit_id",
-            "g_obs_time",
-            "g_flux_error",
-            "g_n_obs",
-            "transit_acq_flags",
-            "transit_proc_flags",
-        )
-        seen_join_pairs: set[tuple[Any, int]] = set()
-        for ep_key, sid_bucket in ep_keys_to_sids.items():
-            target_arr = np.asarray(sorted(set(sid_bucket)))
-            for _, _, ep_rg in active_client.iter_row_groups(
-                ep_key, b1a_ep_cols, target_source_ids=target_arr
+            for g_key in _iter_partition_shard_keys(
+                active_client,
+                GOLDEN_EPOCH_ASTROMETRY_PREFIX,
+                scal_filter,
+                stratify_by="high_dec",
             ):
-                if ep_rg.num_rows == 0:
-                    del ep_rg
-                    continue
-                norm_ep = normalize_epoch_photometry_table(ep_rg, target_source_ids=target_arr)
-                for s_v, tr_v, gt_v in zip(
-                    norm_ep["source_id"].tolist(),
-                    norm_ep["transit_id"].tolist(),
-                    norm_ep["g_obs_time"].tolist(),
+                if (
+                    len(confirmed_high_sids) >= quota_high_dec
+                    and len(confirmed_low_sids) >= quota_low_dec
                 ):
-                    pair_k = (s_v, int(tr_v))
-                    if pair_k in seen_join_pairs:
-                        continue
-                    g_match = golden_records.get(pair_k)
-                    if g_match is None or not np.isfinite(float(gt_v)):
-                        continue
-                    seen_join_pairs.add(pair_k)
-                    joined_sids.add(s_v)
-                    j_g_obs_time.append(float(gt_v))
-                    j_ra0.append(g_match[0])
-                    j_dec0.append(g_match[1])
-                    j_tcb_ns.append(g_match[2])
-                    j_bary_ns.append(g_match[3])
-                    j_psa_rad.append(g_match[4])
-                del norm_ep, ep_rg
-
-        n_joined_sources = len(joined_sids)
-        g_time_arr = np.asarray(j_g_obs_time, dtype=np.float64)
-        ra0_arr = np.asarray(j_ra0, dtype=np.float64)
-        dec0_arr = np.asarray(j_dec0, dtype=np.float64)
-        tcb_ns_arr = np.asarray(j_tcb_ns, dtype=np.float64)
-        bary_ns_arr = np.asarray(j_bary_ns, dtype=np.float64)
-        psa_gold_arr = np.asarray(j_psa_rad, dtype=np.float64)
-        n_joined_transits = int(g_time_arr.size)
-
-        if n_joined_transits > 0:
-            t_with_bary_d = (tcb_ns_arr + bary_ns_arr) / 86_400.0e9
-            t_no_bary_d = tcb_ns_arr / 86_400.0e9
-            dt_bary_s = np.abs(g_time_arr - t_with_bary_d) * 86_400.0
-            dt_nobary_s = np.abs(g_time_arr - t_no_bary_d) * 86_400.0
-
-            recon_tp = reconstruct_scan_angle_rad(
-                g_obs_time_tcb_d=g_time_arr,
-                ra_star_deg=ra0_arr,
-                dec_star_deg=dec0_arr,
-                scan_law_index=scan_law_index,
-                max_gap_s=max_scan_gap_s,
-                max_fov_sep_deg=max_fov_sep_deg,
-                apply_parallel_transport=True,
-            )
-            matched_mask = recon_tp.matched_fov > 0
-            match_rate = float(np.mean(matched_mask))
-
-            dpsi_tp = wrap_180_deg(
-                np.rad2deg(recon_tp.psi_rad[matched_mask] - psa_gold_arr[matched_mask])
-            )
-            dpsi_untrans = wrap_180_deg(
-                np.rad2deg(
-                    recon_tp.psi_fov_untransported_rad[matched_mask]
-                    - psa_gold_arr[matched_mask]
+                    break
+                _scan_golden_shard_for_quotas(
+                    g_key,
+                    quota_high_dec,
+                    quota_low_dec,
+                    record_overflow=bool(is_synthetic),
                 )
+                _log_progress(
+                    verbose,
+                    "B1a",
+                    f"Shard {Path(g_key).name}: high_dec={len(confirmed_high_sids)}/{quota_high_dec}, "
+                    f"low_dec={len(confirmed_low_sids)}/{quota_low_dec}, "
+                    f"transitos={len(golden_records)}.",
+                )
+
+            # En modo SINTETICO con un solo estrato poblado, completar min_b1a_sources sin exigir ambos
+            total_b1a_selected = len(confirmed_high_sids) + len(confirmed_low_sids)
+            if is_synthetic and total_b1a_selected < int(min_b1a_sources) and synthetic_overflow_pool:
+                rem_syn = int(min_b1a_sources) - total_b1a_selected
+                ov_by_key: dict[str, list[tuple[Any, float, float]]] = {}
+                seen_ov: set[Any] = set()
+                for gk_ov, s_ov, r_ov, d_ov in synthetic_overflow_pool:
+                    if (
+                        s_ov in seen_ov
+                        or s_ov in confirmed_high_sids
+                        or s_ov in confirmed_low_sids
+                        or s_ov in rejected_b1a_sids
+                    ):
+                        continue
+                    seen_ov.add(s_ov)
+                    ov_by_key.setdefault(gk_ov, []).append((s_ov, r_ov, d_ov))
+
+                for gk_ov, items_ov in ov_by_key.items():
+                    if rem_syn <= 0:
+                        break
+                    c_sids_ov = [it[0] for it in items_ov]
+                    c_ras_ov = np.asarray([it[1] for it in items_ov], dtype=np.float64)
+                    c_decs_ov = np.asarray([it[2] for it in items_ov], dtype=np.float64)
+                    added_ov = _confirm_bounded_unique_candidates(
+                        c_sids_ov,
+                        c_ras_ov,
+                        c_decs_ov,
+                        rem_syn,
+                        scal_filter,
+                        rejected_b1a_sids,
+                    )
+                    if not added_ov:
+                        continue
+                    rem_syn -= len(added_ov)
+                    for s_add in added_ov:
+                        golden_ref_keys_by_sid.setdefault(s_add, gk_ov)
+                        idx_add = c_sids_ov.index(s_add)
+                        if abs(float(c_decs_ov[idx_add])) > 60.0:
+                            confirmed_high_sids.add(s_add)
+                        else:
+                            confirmed_low_sids.add(s_add)
+                    _, g_xml_ov = active_client.inspect_schema_and_xml(gk_ov)
+                    psa_u_ov = g_xml_ov.get("scan_pos_angle", {}).get("unit", "")
+                    add_arr = np.asarray(sorted(added_ov))
+                    for _, _, rg_ov in active_client.iter_row_groups(
+                        gk_ov, golden_cols, target_source_ids=add_arr
+                    ):
+                        if rg_ov.num_rows > 0:
+                            ng_ov = normalize_golden_epoch_astrometry_table(
+                                rg_ov, scan_pos_angle_unit=psa_u_ov
+                            )
+                            for idx in range(ng_ov["source_id"].size):
+                                golden_records[
+                                    (ng_ov["source_id"][idx].item(), int(ng_ov["transit_id"][idx]))
+                                ] = (
+                                    float(ng_ov["ra0_deg"][idx]),
+                                    float(ng_ov["dec0_deg"][idx]),
+                                    float(ng_ov["obs_time_tcb_mean_ns"][idx]),
+                                    float(ng_ov["obs_time_bary_corr_mean_ns"][idx]),
+                                    float(ng_ov["scan_pos_angle_rad"][idx]),
+                                )
+                            del ng_ov
+                        del rg_ov
+
+            golden_sources_count = len(confirmed_high_sids) + len(confirmed_low_sids)
+            del synthetic_overflow_pool, rejected_b1a_sids
+
+            # Agrupar source_id de GoldenSample por shard de EpochPhotometry correspondiente
+            ep_keys_to_sids: dict[str, list[Any]] = {}
+            all_ep_regions = active_client.list_product_regions(EPOCH_PHOTOMETRY_PREFIX)
+            ep_nside: int | None = None
+            for order in range(0, 7):
+                if len(all_ep_regions) == 12 * (4 ** order):
+                    ep_nside = 1 << order
+                    break
+
+            for sid_v, ref_g_key in golden_ref_keys_by_sid.items():
+                comp_keys = active_client.find_companion_keys(EPOCH_PHOTOMETRY_PREFIX, ref_g_key)
+                if not comp_keys and ep_nside is not None and isinstance(sid_v, int):
+                    order_k = int(round(float(np.log2(ep_nside))))
+                    rid_guess = int(sid_v) >> (35 + 2 * (12 - order_k))
+                    comp_keys = active_client.list_parquet_keys(
+                        f"{EPOCH_PHOTOMETRY_PREFIX}region={rid_guess:03d}/"
+                    )
+                for ck in comp_keys:
+                    ep_keys_to_sids.setdefault(ck, []).append(sid_v)
+
+            joined_sids: set[Any] = set()
+            j_g_obs_time: list[float] = []
+            j_ra0: list[float] = []
+            j_dec0: list[float] = []
+            j_tcb_ns: list[float] = []
+            j_bary_ns: list[float] = []
+            j_psa_rad: list[float] = []
+
+            b1a_ep_cols = (
+                "source_id",
+                "transit_id",
+                "g_obs_time",
+                "g_flux_error",
+                "g_n_obs",
+                "transit_acq_flags",
+                "transit_proc_flags",
             )
-            high_dec_m = np.abs(dec0_arr[matched_mask]) > 60.0
+            seen_join_pairs: set[tuple[Any, int]] = set()
+            for ep_key, sid_bucket in ep_keys_to_sids.items():
+                target_arr = np.asarray(sorted(set(sid_bucket)))
+                for _, _, ep_rg in active_client.iter_row_groups(
+                    ep_key, b1a_ep_cols, target_source_ids=target_arr
+                ):
+                    if ep_rg.num_rows == 0:
+                        del ep_rg
+                        continue
+                    norm_ep = normalize_epoch_photometry_table(ep_rg, target_source_ids=target_arr)
+                    for s_v, tr_v, gt_v in zip(
+                        norm_ep["source_id"].tolist(),
+                        norm_ep["transit_id"].tolist(),
+                        norm_ep["g_obs_time"].tolist(),
+                    ):
+                        pair_k = (s_v, int(tr_v))
+                        if pair_k in seen_join_pairs:
+                            continue
+                        g_match = golden_records.get(pair_k)
+                        if g_match is None or not np.isfinite(float(gt_v)):
+                            continue
+                        seen_join_pairs.add(pair_k)
+                        joined_sids.add(s_v)
+                        j_g_obs_time.append(float(gt_v))
+                        j_ra0.append(g_match[0])
+                        j_dec0.append(g_match[1])
+                        j_tcb_ns.append(g_match[2])
+                        j_bary_ns.append(g_match[3])
+                        j_psa_rad.append(g_match[4])
+                    del norm_ep, ep_rg
 
-            tp_global = _residual_summary_deg(dpsi_tp)
-            untrans_global = _residual_summary_deg(dpsi_untrans)
-            tp_high_dec = _residual_summary_deg(dpsi_tp[high_dec_m])
-            untrans_high_dec = _residual_summary_deg(dpsi_untrans[high_dec_m])
-            time_alignment = {
-                "median_abs_dt_with_bary_corr_s": float(np.median(dt_bary_s)),
-                "p99_abs_dt_with_bary_corr_s": float(np.percentile(dt_bary_s, 99.0)),
-                "median_abs_dt_without_bary_corr_s": float(np.median(dt_nobary_s)),
-                "p99_abs_dt_without_bary_corr_s": float(np.percentile(dt_nobary_s, 99.0)),
+            n_joined_sources = len(joined_sids)
+            g_time_arr = np.asarray(j_g_obs_time, dtype=np.float64)
+            ra0_arr = np.asarray(j_ra0, dtype=np.float64)
+            dec0_arr = np.asarray(j_dec0, dtype=np.float64)
+            tcb_ns_arr = np.asarray(j_tcb_ns, dtype=np.float64)
+            bary_ns_arr = np.asarray(j_bary_ns, dtype=np.float64)
+            psa_gold_arr = np.asarray(j_psa_rad, dtype=np.float64)
+            n_joined_transits = int(g_time_arr.size)
+
+            if n_joined_transits > 0:
+                t_with_bary_d = (tcb_ns_arr + bary_ns_arr) / 86_400.0e9
+                t_no_bary_d = tcb_ns_arr / 86_400.0e9
+                dt_bary_s = np.abs(g_time_arr - t_with_bary_d) * 86_400.0
+                dt_nobary_s = np.abs(g_time_arr - t_no_bary_d) * 86_400.0
+
+                recon_tp = reconstruct_scan_angle_rad(
+                    g_obs_time_tcb_d=g_time_arr,
+                    ra_star_deg=ra0_arr,
+                    dec_star_deg=dec0_arr,
+                    scan_law_index=scan_law_index,
+                    max_gap_s=max_scan_gap_s,
+                    max_fov_sep_deg=max_fov_sep_deg,
+                    apply_parallel_transport=True,
+                )
+                matched_mask = recon_tp.matched_fov > 0
+                match_rate = float(np.mean(matched_mask))
+
+                dpsi_tp = wrap_180_deg(
+                    np.rad2deg(recon_tp.psi_rad[matched_mask] - psa_gold_arr[matched_mask])
+                )
+                dpsi_untrans = wrap_180_deg(
+                    np.rad2deg(
+                        recon_tp.psi_fov_untransported_rad[matched_mask]
+                        - psa_gold_arr[matched_mask]
+                    )
+                )
+                high_dec_m = np.abs(dec0_arr[matched_mask]) > 60.0
+
+                tp_global = _residual_summary_deg(dpsi_tp)
+                untrans_global = _residual_summary_deg(dpsi_untrans)
+                tp_high_dec = _residual_summary_deg(dpsi_tp[high_dec_m])
+                untrans_high_dec = _residual_summary_deg(dpsi_untrans[high_dec_m])
+                time_alignment = {
+                    "median_abs_dt_with_bary_corr_s": float(np.median(dt_bary_s)),
+                    "p99_abs_dt_with_bary_corr_s": float(np.percentile(dt_bary_s, 99.0)),
+                    "median_abs_dt_without_bary_corr_s": float(np.median(dt_nobary_s)),
+                    "p99_abs_dt_without_bary_corr_s": float(np.percentile(dt_nobary_s, 99.0)),
+                }
+                del recon_tp, dpsi_tp, dpsi_untrans
+            else:
+                match_rate = 0.0
+                tp_global = _residual_summary_deg(np.empty(0, dtype=np.float64))
+                untrans_global = _residual_summary_deg(np.empty(0, dtype=np.float64))
+                tp_high_dec = _residual_summary_deg(np.empty(0, dtype=np.float64))
+                untrans_high_dec = _residual_summary_deg(np.empty(0, dtype=np.float64))
+                time_alignment = {
+                    "median_abs_dt_with_bary_corr_s": None,
+                    "p99_abs_dt_with_bary_corr_s": None,
+                    "median_abs_dt_without_bary_corr_s": None,
+                    "p99_abs_dt_without_bary_corr_s": None,
+                }
+
+            ne_verified = bool(ne_report.get("is_ne_convention", False))
+            b1a_passed = bool(
+                n_joined_sources >= int(min_b1a_sources)
+                and ne_verified
+                and match_rate >= 0.995
+                and tp_global["median_abs_deg"] is not None
+                and tp_global["median_abs_deg"] < 0.05
+                and tp_global["p99_abs_deg"] is not None
+                and tp_global["p99_abs_deg"] < 0.50
+                and tp_global["mean_bias_deg"] is not None
+                and abs(tp_global["mean_bias_deg"]) < 0.10
+            )
+            n_high_confirmed = len(confirmed_high_sids)
+            n_low_confirmed = len(confirmed_low_sids)
+            tp_improvement_high_dec = _compute_parallel_transport_improvement(
+                untrans_high_dec, tp_high_dec
+            )
+            b1a_metrics_out = {
+                "n_golden_scal_sources_found": golden_sources_count,
+                "n_joined_sources": n_joined_sources,
+                "n_joined_transits": n_joined_transits,
+                "min_b1a_sources_required": int(min_b1a_sources),
+                "match_rate": match_rate,
+                "scan_law_ne_convention": ne_report,
+                "time_alignment": time_alignment,
+                "residuals_with_parallel_transport_global": tp_global,
+                "residuals_without_parallel_transport_global": untrans_global,
+                "residuals_with_parallel_transport_abs_dec_gt_60": tp_high_dec,
+                "residuals_without_parallel_transport_abs_dec_gt_60": untrans_high_dec,
+                "parallel_transport_improvement_abs_dec_gt_60": tp_improvement_high_dec,
             }
-            del recon_tp, dpsi_tp, dpsi_untrans
-        else:
-            match_rate = 0.0
-            tp_global = _residual_summary_deg(np.empty(0, dtype=np.float64))
-            untrans_global = _residual_summary_deg(np.empty(0, dtype=np.float64))
-            tp_high_dec = _residual_summary_deg(np.empty(0, dtype=np.float64))
-            untrans_high_dec = _residual_summary_deg(np.empty(0, dtype=np.float64))
-            time_alignment = {
-                "median_abs_dt_with_bary_corr_s": None,
-                "p99_abs_dt_with_bary_corr_s": None,
-                "median_abs_dt_without_bary_corr_s": None,
-                "p99_abs_dt_without_bary_corr_s": None,
-            }
 
-        ne_verified = bool(ne_report.get("is_ne_convention", False))
-        b1a_passed = bool(
-            n_joined_sources >= int(min_b1a_sources)
-            and ne_verified
-            and match_rate >= 0.995
-            and tp_global["median_abs_deg"] is not None
-            and tp_global["median_abs_deg"] < 0.05
-            and tp_global["p99_abs_deg"] is not None
-            and tp_global["p99_abs_deg"] < 0.50
-            and tp_global["mean_bias_deg"] is not None
-            and abs(tp_global["mean_bias_deg"]) < 0.10
-        )
-        n_high_confirmed = len(confirmed_high_sids)
-        n_low_confirmed = len(confirmed_low_sids)
-
-        # Liberar explicitamente estructuras de B1(a) y ScanLawIndex antes de iniciar B1(b)
-        del (
-            golden_records,
-            confirmed_high_sids,
-            confirmed_low_sids,
-            golden_ref_keys_by_sid,
-            ep_keys_to_sids,
-            joined_sids,
-            seen_join_pairs,
-            j_g_obs_time,
-            j_ra0,
-            j_dec0,
-            j_tcb_ns,
-            j_bary_ns,
-            j_psa_rad,
-            g_time_arr,
-            ra0_arr,
-            dec0_arr,
-            tcb_ns_arr,
-            bary_ns_arr,
-            psa_gold_arr,
-            scan_law_index,
-        )
-        gc.collect()
-        _log_progress(
-            verbose,
-            "B1a-done",
-            f"b1a_passed={b1a_passed} (fuentes={n_joined_sources}, high={n_high_confirmed}, "
-            f"low={n_low_confirmed}, transitos={n_joined_transits}); memoria B1a/ScanLaw liberada.",
-        )
+            # Liberar explicitamente estructuras de B1(a) y ScanLawIndex antes de iniciar B1(b)
+            del (
+                golden_records,
+                confirmed_high_sids,
+                confirmed_low_sids,
+                golden_ref_keys_by_sid,
+                ep_keys_to_sids,
+                joined_sids,
+                seen_join_pairs,
+                j_g_obs_time,
+                j_ra0,
+                j_dec0,
+                j_tcb_ns,
+                j_bary_ns,
+                j_psa_rad,
+                g_time_arr,
+                ra0_arr,
+                dec0_arr,
+                tcb_ns_arr,
+                bary_ns_arr,
+                psa_gold_arr,
+                scan_law_index,
+            )
+            gc.collect()
+            _log_progress(
+                verbose,
+                "B1a-done",
+                f"b1a_passed={b1a_passed} (fuentes={n_joined_sources}, high={n_high_confirmed}, "
+                f"low={n_low_confirmed}, transitos={n_joined_transits}); memoria B1a/ScanLaw liberada.",
+            )
 
         # -------------------------------------------------------------------
         # B1(b): Auditoria bit a bit streaming en S_cal (sin VariEpochFlags)
         # -------------------------------------------------------------------
-        xml_descriptions: dict[str, dict[str, Any]] = {}
+        xml_descriptions: dict[str, dict[str, Any]] = {
+            "EpochPhotometry": {},
+            "AllSourcePhotometry": {},
+            "AllSourceFlags": {},
+        }
         b1b_sources_collected: set[Any] = set()
         b1b_rejected_sids: set[Any] = set()
         b1b_acc = B1bStreamingAccumulator()
+        audited_stratum_by_sid: dict[Any, tuple[str, str, str]] = {}
+        audited_ep_keys_by_sid: dict[Any, tuple[str, ...]] = {}
+        audited_asf_by_sid: dict[Any, tuple[str, str]] = {}
 
         # Cuota maxima por shard cuando hay multiples regiones para garantizar mezcla round-robin
         gs_regions = active_client.list_product_regions(GAIA_SOURCE_PREFIX)
@@ -1861,9 +2335,14 @@ def run_scal_b1_validation(
 
             shard_goal = min(rem_total, per_shard_b1b_cap)
             shard_confirmed_sids: list[Any] = []
+            shard_ra_all: list[np.ndarray] = []
+            shard_dec_all: list[np.ndarray] = []
+            shard_confirmed_meta: dict[Any, tuple[float, float, float]] = {}
 
             for _, _, gs_rg in active_client.iter_row_groups(
-                gs_key, ("source_id", "ra", "dec")
+                gs_key,
+                ("source_id", "ra", "dec"),
+                optional_columns=("phot_g_mean_mag",),
             ):
                 if gs_rg.num_rows == 0 or len(shard_confirmed_sids) >= shard_goal:
                     del gs_rg
@@ -1874,11 +2353,22 @@ def run_scal_b1_validation(
                 gs_sids = gs_rg["source_id"].to_numpy(zero_copy_only=False)
                 gs_ra = _to_f64_clean(gs_rg["ra"])
                 gs_dec = _to_f64_clean(gs_rg["dec"])
+                gs_gmag = (
+                    _to_f64_clean(gs_rg["phot_g_mean_mag"])
+                    if "phot_g_mean_mag" in gs_rg.column_names
+                    else np.full(gs_rg.num_rows, np.nan, dtype=np.float64)
+                )
+                fin_gs = np.isfinite(gs_ra) & np.isfinite(gs_dec)
+                if np.any(fin_gs):
+                    shard_ra_all.append(gs_ra[fin_gs])
+                    shard_dec_all.append(gs_dec[fin_gs])
+
                 corr_gs = scal_filter.corridor_mask(gs_ra, gs_dec)
                 if np.any(corr_gs):
                     c_sids = gs_sids[corr_gs]
                     c_ras = gs_ra[corr_gs]
                     c_decs = gs_dec[corr_gs]
+                    c_gmags = gs_gmag[corr_gs]
                     known_b1b = (
                         b1b_sources_collected
                         | b1b_rejected_sids
@@ -1887,14 +2377,16 @@ def run_scal_b1_validation(
                     u_sids: list[Any] = []
                     u_ras: list[float] = []
                     u_decs: list[float] = []
-                    for s_i, r_i, d_i in zip(
-                        c_sids.tolist(), c_ras.tolist(), c_decs.tolist()
+                    u_meta: dict[Any, tuple[float, float, float]] = {}
+                    for s_i, r_i, d_i, g_i in zip(
+                        c_sids.tolist(), c_ras.tolist(), c_decs.tolist(), c_gmags.tolist()
                     ):
                         if s_i not in known_b1b:
                             known_b1b.add(s_i)
                             u_sids.append(s_i)
                             u_ras.append(float(r_i))
                             u_decs.append(float(d_i))
+                            u_meta[s_i] = (float(r_i), float(d_i), float(g_i))
 
                     need_rg = shard_goal - len(shard_confirmed_sids)
                     if need_rg > 0 and u_sids:
@@ -1908,6 +2400,8 @@ def run_scal_b1_validation(
                             min_batch=min(1024, max(32, len(u_sids))),
                         )
                         shard_confirmed_sids.extend(added_gs)
+                        for s_add in added_gs:
+                            shard_confirmed_meta[s_add] = u_meta[s_add]
                 del gs_rg
                 if len(shard_confirmed_sids) >= shard_goal:
                     break
@@ -1915,13 +2409,52 @@ def run_scal_b1_validation(
             if not shard_confirmed_sids:
                 continue
 
+            # Calcular estrato (window_class, crowding, galactic_b_bin) de las fuentes confirmadas del shard
+            shard_stratum_by_sid: dict[Any, tuple[str, str, str]] = {}
+            conf_sids_list = list(shard_confirmed_meta.keys())
+            conf_ras = np.array([shard_confirmed_meta[s][0] for s in conf_sids_list], dtype=np.float64)
+            conf_decs = np.array([shard_confirmed_meta[s][1] for s in conf_sids_list], dtype=np.float64)
+            conf_gmags = np.array([shard_confirmed_meta[s][2] for s in conf_sids_list], dtype=np.float64)
+            conf_abs_b = np.abs(icrs_to_galactic_lat_deg(conf_ras, conf_decs))
+
+            all_ra_cat = np.concatenate(shard_ra_all) if shard_ra_all else conf_ras
+            all_dec_cat = np.concatenate(shard_dec_all) if shard_dec_all else conf_decs
+            if all_ra_cat.size >= 2:
+                tree_shard = cKDTree(_unit_vectors_3d(all_ra_cat, all_dec_cat))
+                dists_chord, _ = tree_shard.query(_unit_vectors_3d(conf_ras, conf_decs), k=2)
+                nn_chord = dists_chord[:, 1]
+                nn_sep_arcsec = np.rad2deg(2.0 * np.arcsin(np.clip(0.5 * nn_chord, 0.0, 1.0))) * 3600.0
+            else:
+                nn_sep_arcsec = np.full(len(conf_sids_list), np.inf, dtype=np.float64)
+
+            for idx_c, s_c in enumerate(conf_sids_list):
+                g_val = float(conf_gmags[idx_c])
+                win_cls = "2D_G_le_13" if (np.isfinite(g_val) and g_val <= 13.0) else "1D_G_gt_13"
+                sep_nn = float(nn_sep_arcsec[idx_c])
+                if sep_nn < 1.5:
+                    crowd_cls = "dense"
+                elif sep_nn <= 2.5:
+                    crowd_cls = "moderate"
+                else:
+                    crowd_cls = "isolated"
+                b_val = float(conf_abs_b[idx_c])
+                if b_val < 10.0:
+                    gb_bin = "lt10"
+                elif b_val < 20.0:
+                    gb_bin = "10_20"
+                else:
+                    gb_bin = "ge20"
+                shard_stratum_by_sid[s_c] = (win_cls, crowd_cls, gb_bin)
+
+            del shard_ra_all, shard_dec_all, shard_confirmed_meta
+
             ep_comp = active_client.find_companion_keys(EPOCH_PHOTOMETRY_PREFIX, gs_key)
             asp_comp = active_client.find_companion_keys(ALL_SOURCE_PHOTOMETRY_PREFIX, gs_key)
             asf_comp = active_client.find_companion_keys(ALL_SOURCE_FLAGS_PREFIX, gs_key)
             if not (ep_comp and asp_comp and asf_comp):
                 continue
 
-            if not xml_descriptions:
+            if not xml_descriptions["EpochPhotometry"]:
                 _, full_xml = active_client.inspect_schema_and_xml(ep_comp[0])
                 for col_interest in (
                     "transit_acq_flags",
@@ -1932,14 +2465,29 @@ def run_scal_b1_validation(
                     "g_flux_error",
                 ):
                     if col_interest in full_xml:
-                        xml_descriptions[col_interest] = full_xml[col_interest]
+                        xml_descriptions["EpochPhotometry"][col_interest] = full_xml[col_interest]
+                b1b_acc.high_bits_acc.set_xml_field_meta(
+                    xml_descriptions["EpochPhotometry"].get("transit_proc_flags")
+                )
 
             scal_sids_arr = np.asarray(sorted(set(shard_confirmed_sids)))
             shard_asp: dict[Any, tuple[int, int, int, int, int, bool]] = {}
             shard_asf: dict[Any, tuple[str, str]] = {}
 
             for asp_k in asp_comp:
-                asp_names, _ = active_client.inspect_schema_and_xml(asp_k)
+                asp_names, asp_xml = active_client.inspect_schema_and_xml(asp_k)
+                if not xml_descriptions["AllSourcePhotometry"]:
+                    for col_interest in (
+                        "phot_g_n_obs",
+                        "phot_g_n_cal",
+                        "phot_g_n_uncal",
+                        "phot_g_n_outlier",
+                        "phot_g_proc_flags",
+                        "unreliable_g",
+                        "unreliable_g_photometry",
+                    ):
+                        if col_interest in asp_xml:
+                            xml_descriptions["AllSourcePhotometry"][col_interest] = asp_xml[col_interest]
                 unrel_col = (
                     "unreliable_g"
                     if "unreliable_g" in asp_names
@@ -1987,6 +2535,14 @@ def run_scal_b1_validation(
                 del asp_t
 
             for asf_k in asf_comp:
+                if not xml_descriptions["AllSourceFlags"]:
+                    _, asf_xml = active_client.inspect_schema_and_xml(asf_k)
+                    for col_interest in (
+                        "phot_variable_flag",
+                        "phot_variable_best_class",
+                    ):
+                        if col_interest in asf_xml:
+                            xml_descriptions["AllSourceFlags"][col_interest] = asf_xml[col_interest]
                 asf_t = active_client.read_key_columns(
                     asf_k,
                     ("source_id", "phot_variable_flag"),
@@ -2015,7 +2571,7 @@ def run_scal_b1_validation(
                 eligible_sids = eligible_sids[:rem_total]
             eligible_arr = np.asarray(eligible_sids)
 
-            def _iter_shard_ep_chunks() -> Iterator[dict[str, np.ndarray]]:
+            def _iter_shard_ep_chunks() -> Iterator[tuple[dict[str, np.ndarray], str]]:
                 for ep_k in ep_comp:
                     for _, _, ep_rg in active_client.iter_row_groups(
                         ep_k,
@@ -2028,12 +2584,17 @@ def run_scal_b1_validation(
                             "transit_acq_flags",
                             "transit_proc_flags",
                         ),
-                        optional_columns=("phot_ccd_proc_flags",),
                         target_source_ids=eligible_arr,
                     ):
                         if ep_rg.num_rows > 0:
-                            yield normalize_epoch_photometry_table(
-                                ep_rg, target_source_ids=eligible_arr
+                            ep_proc_raw_dtype = get_column_raw_dtype_str(
+                                ep_rg, "transit_proc_flags"
+                            )
+                            yield (
+                                normalize_epoch_photometry_table(
+                                    ep_rg, target_source_ids=eligible_arr
+                                ),
+                                ep_proc_raw_dtype,
                             )
                         del ep_rg
 
@@ -2042,6 +2603,12 @@ def run_scal_b1_validation(
                 shard_asp,
                 shard_asf,
             )
+            ep_comp_tuple = tuple(ep_comp)
+            for s_aud in audited_in_shard:
+                if s_aud in shard_stratum_by_sid:
+                    audited_stratum_by_sid[s_aud] = shard_stratum_by_sid[s_aud]
+                audited_ep_keys_by_sid[s_aud] = ep_comp_tuple
+                audited_asf_by_sid[s_aud] = shard_asf[s_aud]
             b1b_sources_collected.update(audited_in_shard)
             del shard_asp, shard_asf, shard_confirmed_sids
             gc.collect()
@@ -2055,89 +2622,144 @@ def run_scal_b1_validation(
             if len(b1b_sources_collected) >= int(min_b1b_sources):
                 break
 
+        # -------------------------------------------------------------------
+        # B1(b) submuestra estratificada dedicada para `phot_ccd_proc_flags`
+        # -------------------------------------------------------------------
+        ccd_target = min(int(min_ccd_subsample_sources), len(b1b_sources_collected))
+        by_stratum: dict[tuple[str, str, str], list[Any]] = {}
+        for s_aud in sorted(b1b_sources_collected):
+            st_key = audited_stratum_by_sid.get(s_aud, ("1D_G_gt_13", "isolated", "ge20"))
+            by_stratum.setdefault(st_key, []).append(s_aud)
+
+        ccd_selected_sids: list[Any] = []
+        ccd_strata_counts: dict[str, int] = {}
+        stratum_keys_sorted = sorted(by_stratum.keys())
+        stratum_cursors = {k: 0 for k in stratum_keys_sorted}
+        while len(ccd_selected_sids) < ccd_target and stratum_keys_sorted:
+            progressed_ccd = False
+            for st_key in stratum_keys_sorted:
+                if len(ccd_selected_sids) >= ccd_target:
+                    break
+                cur_i = stratum_cursors[st_key]
+                bucket = by_stratum[st_key]
+                if cur_i < len(bucket):
+                    ccd_selected_sids.append(bucket[cur_i])
+                    stratum_cursors[st_key] = cur_i + 1
+                    st_label = f"{st_key[0]}|{st_key[1]}|{st_key[2]}"
+                    ccd_strata_counts[st_label] = ccd_strata_counts.get(st_label, 0) + 1
+                    progressed_ccd = True
+            if not progressed_ccd:
+                break
+
+        ccd_ep_buckets: dict[str, list[Any]] = {}
+        for s_sel in ccd_selected_sids:
+            for ep_k in audited_ep_keys_by_sid.get(s_sel, ()):
+                ccd_ep_buckets.setdefault(ep_k, []).append(s_sel)
+
+        ccd_sub_acc = _BitColumnStreamingAccumulator()
+        uncovered_corruption_transits = 0
+        ccd_base_cols = (
+            "source_id",
+            "transit_id",
+            "g_obs_time",
+            "g_flux_error",
+            "g_n_obs",
+        )
+        for ep_k, sid_list in ccd_ep_buckets.items():
+            ep_schema_names, _ = active_client.inspect_schema_and_xml(ep_k)
+            if "phot_ccd_proc_flags" not in ep_schema_names:
+                continue
+            target_ccd_arr = np.asarray(sorted(set(sid_list)))
+            for _, _, ep_rg in active_client.iter_row_groups(
+                ep_k,
+                (*ccd_base_cols, "phot_ccd_proc_flags"),
+                target_source_ids=target_ccd_arr,
+            ):
+                if ep_rg.num_rows == 0:
+                    del ep_rg
+                    continue
+                norm_ccd = normalize_epoch_photometry_table(
+                    ep_rg, target_source_ids=target_ccd_arr
+                )
+                sub_sid_c = norm_ccd["source_id"]
+                if sub_sid_c.size > 0:
+                    sub_time_c = norm_ccd["g_obs_time"]
+                    sub_sig_c = norm_ccd["g_flux_error"]
+                    sub_nobs_c = norm_ccd["g_n_obs"]
+                    sub_ccd_c = norm_ccd["phot_ccd_proc_flags"]
+                    hard_inv_c = (
+                        (sub_nobs_c <= 0)
+                        | (~np.isfinite(sub_time_c))
+                        | (~np.isfinite(sub_sig_c))
+                        | (sub_sig_c <= 0.0)
+                    )
+                    n_mc = sub_sid_c.size
+                    is_var_c = np.zeros(n_mc, dtype=bool)
+                    is_const_c = np.zeros(n_mc, dtype=bool)
+                    is_ecl_c = np.zeros(n_mc, dtype=bool)
+                    for i_c, sid_c in enumerate(sub_sid_c.tolist()):
+                        vf_c, vc_c = audited_asf_by_sid[sid_c]
+                        vf_up_c = vf_c.strip().upper()
+                        if vf_up_c == "VARIABLE":
+                            is_var_c[i_c] = True
+                        elif vf_up_c in ("NON_VARIABLE", "CONSTANT"):
+                            is_const_c[i_c] = True
+                        if "ECL" in vc_c.upper():
+                            is_ecl_c[i_c] = True
+                    ccd_sub_acc.update(
+                        sub_ccd_c, hard_inv_c, is_const_c, is_var_c, is_ecl_c
+                    )
+                    uncovered_corruption_transits += int(
+                        np.sum((sub_ccd_c != 0) & (~hard_inv_c))
+                    )
+                del norm_ccd, ep_rg
+
         proc_audit = b1b_acc.proc_acc.finalize()
         acq_audit = b1b_acc.acq_acc.finalize()
-        ccd_audit = b1b_acc.ccd_acc.finalize()
+        ccd_audit = ccd_sub_acc.finalize()
+        n_ccd_transits = int(ccd_sub_acc.n_total)
+        uncovered_corruption_fraction = (
+            float(uncovered_corruption_transits) / float(n_ccd_transits)
+            if n_ccd_transits > 0
+            else 0.0
+        )
+        alert_uncovered_corruption_gt_1pct = bool(uncovered_corruption_fraction > 0.01)
+        ccd_subsample_summary: dict[str, Any] = {
+            "n_sources": len(ccd_selected_sids),
+            "n_transits": n_ccd_transits,
+            "strata_counts": dict(sorted(ccd_strata_counts.items())),
+            "uncovered_corruption_transits": int(uncovered_corruption_transits),
+            "uncovered_corruption_fraction": float(uncovered_corruption_fraction),
+            "alert_uncovered_corruption_gt_1pct": alert_uncovered_corruption_gt_1pct,
+            "bit_audit": ccd_audit,
+        }
+
         accounting = b1b_acc.accounting_summary()
+        high_bits_diagnostics = b1b_acc.high_bits_acc.finalize()
 
-        # Proponer PhotometryRejectionRule preliminar SIN congelar automaticamente
-        cand_proc_mask = 0
-        excl_var_proc: list[int] = []
-        for row_p in proc_audit:
-            enr_v = row_p["enrichment_var_over_const"]
-            enr_e = row_p["enrichment_ecl_over_const"]
-            is_var_enriched = (enr_v is not None and enr_v >= 3.0) or (
-                enr_e is not None and enr_e >= 3.0
-            )
-            if (
-                row_p["n_active"] >= 5
-                and is_var_enriched
-                and row_p["frac_hard_invalid_when_active"] < 0.50
-            ):
-                excl_var_proc.append(int(row_p["bit"]))
-            elif (
-                row_p["n_active"] >= 5
-                and row_p["frac_hard_invalid_when_active"] >= 0.95
-                and not is_var_enriched
-            ):
-                cand_proc_mask |= int(row_p["bitmask_int"])
-
-        cand_acq_mask = 0
-        excl_var_acq: list[int] = []
-        for row_a in acq_audit:
-            enr_v = row_a["enrichment_var_over_const"]
-            enr_e = row_a["enrichment_ecl_over_const"]
-            is_var_enriched = (enr_v is not None and enr_v >= 3.0) or (
-                enr_e is not None and enr_e >= 3.0
-            )
-            if (
-                row_a["n_active"] >= 5
-                and is_var_enriched
-                and row_a["frac_hard_invalid_when_active"] < 0.50
-            ):
-                excl_var_acq.append(int(row_a["bit"]))
-            elif (
-                row_a["n_active"] >= 5
-                and row_a["frac_hard_invalid_when_active"] >= 0.95
-                and not is_var_enriched
-            ):
-                cand_acq_mask |= int(row_a["bitmask_int"])
-
-        proposed_rule = PhotometryRejectionRule(
-            rule_status="pending_human_review",
-            reject_transit_proc_bitmask=cand_proc_mask,
-            reject_transit_acq_bitmask=cand_acq_mask,
-            require_g_n_obs_gt_zero=True,
-            require_finite_time_and_positive_sigma=True,
-            excluded_variability_like_proc_bits=tuple(excl_var_proc),
-            excluded_variability_like_acq_bits=tuple(excl_var_acq),
-            notes=(
-                "Propuesta automatica de Etapa B1(b) en S_cal. "
-                "Requiere revision humana explicita antes de congelar rule_status='frozen'."
-            ),
+        proposed_rule = propose_b1_rejection_rule_from_audit(
+            proc_audit=proc_audit,
+            acq_audit=acq_audit,
+            xml_descriptions=xml_descriptions,
+            high_bits_diagnostics=high_bits_diagnostics,
         )
 
         b1b_audit_complete = bool(len(b1b_sources_collected) >= int(min_b1b_sources))
+        provenance = _collect_runtime_provenance()
 
         report: dict[str, Any] = {
             "manifest_version": manifest.version,
-            "manifest_sha256": manifest.compute_sha256(),
+            "manifest_sha256": manifest_sha,
+            "partition_manifest_sha256": manifest_sha,
             "partition": "S_cal",
             "is_synthetic": bool(is_synthetic),
+            "package_version": provenance["package_version"],
+            "git_commit": provenance["git_commit"],
+            "git_dirty": provenance["git_dirty"],
+            "b1a_source_mode": b1a_source_mode,
+            "b1a_artifact_sha256": b1a_artifact_sha256,
             "b1a_passed": b1a_passed,
-            "b1a_metrics": {
-                "n_golden_scal_sources_found": golden_sources_count,
-                "n_joined_sources": n_joined_sources,
-                "n_joined_transits": n_joined_transits,
-                "min_b1a_sources_required": int(min_b1a_sources),
-                "match_rate": match_rate,
-                "scan_law_ne_convention": ne_report,
-                "time_alignment": time_alignment,
-                "residuals_with_parallel_transport_global": tp_global,
-                "residuals_without_parallel_transport_global": untrans_global,
-                "residuals_with_parallel_transport_abs_dec_gt_60": tp_high_dec,
-                "residuals_without_parallel_transport_abs_dec_gt_60": untrans_high_dec,
-            },
+            "b1a_metrics": b1a_metrics_out,
             "b1b_audit_complete": b1b_audit_complete,
             "b1b_metrics": {
                 "n_scal_sources_audited": len(b1b_sources_collected),
@@ -2147,14 +2769,22 @@ def run_scal_b1_validation(
                 "n_variable_transits": b1b_acc.proc_acc.n_var,
                 "n_eclipsing_transits": b1b_acc.proc_acc.n_ecl,
                 "min_b1b_sources_required": int(min_b1b_sources),
+                "source_counts_by_phot_variable_flag": b1b_acc.source_counts_by_phot_variable_flag,
+                "source_counts_by_phot_variable_best_class": b1b_acc.source_counts_by_phot_variable_best_class,
+                "transit_counts_by_phot_variable_flag": b1b_acc.transit_counts_by_phot_variable_flag,
+                "transit_counts_by_phot_variable_best_class": b1b_acc.transit_counts_by_phot_variable_best_class,
                 "voparquet_xml_descriptions": xml_descriptions,
+                "high_bits_15_31_diagnostics": high_bits_diagnostics,
                 "accounting_reconciliation": accounting,
                 "transit_proc_flags_bit_audit": proc_audit,
                 "transit_acq_flags_bit_audit": acq_audit,
                 "phot_ccd_proc_flags_bit_audit": ccd_audit,
+                "phot_ccd_proc_flags_subsample": ccd_subsample_summary,
             },
             "proposed_rule": proposed_rule.to_dict(),
             "frozen_rule": None,
+            "b1_frozen_rule_sha256": None,
+            "accounting_exception_justification": None,
             "gate_b1_passed": False,
             "io_stats": {
                 "bytes_downloaded": int(active_client.total_bytes_downloaded),
@@ -2180,41 +2810,344 @@ def run_scal_b1_validation(
             active_client.close()
 
 
+def _verify_accounting_and_rule_congruence(
+    payload: Mapping[str, Any],
+    rule: PhotometryRejectionRule,
+) -> None:
+    """Valida reconciliacion contable `sum(g_n_obs) vs phot_g_n_cal` y congruencia de bits."""
+    b1b_metrics = payload.get("b1b_metrics")
+    if not isinstance(b1b_metrics, Mapping):
+        raise RuntimeError(
+            "Compuerta B1 bloqueada: 'b1b_metrics' ausente o invalido en scal_validation_b1.json."
+        )
+
+    acc_rec = b1b_metrics.get("accounting_reconciliation")
+    if not isinstance(acc_rec, Mapping):
+        raise RuntimeError(
+            "Compuerta B1 bloqueada: 'accounting_reconciliation' ausente en b1b_metrics."
+        )
+    cal_rec = acc_rec.get("sum_g_n_obs_vs_phot_g_n_cal")
+    if not isinstance(cal_rec, Mapping):
+        raise RuntimeError(
+            "Compuerta B1 bloqueada: falta reconciliacion 'sum_g_n_obs_vs_phot_g_n_cal' en b1b_metrics."
+        )
+
+    n_src_raw = cal_rec.get("n_sources", 0)
+    if isinstance(n_src_raw, bool) or not isinstance(n_src_raw, (int, np.integer)) or int(n_src_raw) <= 0:
+        raise RuntimeError(
+            f"Compuerta B1 bloqueada: n_sources invalido en sum_g_n_obs_vs_phot_g_n_cal ({n_src_raw!r})."
+        )
+
+    exact_frac_raw = cal_rec.get("exact_match_fraction")
+    if isinstance(exact_frac_raw, bool) or not isinstance(exact_frac_raw, (int, float, np.number)):
+        raise RuntimeError(
+            "Compuerta B1 bloqueada: exact_match_fraction ausente o invalido en sum_g_n_obs_vs_phot_g_n_cal."
+        )
+    exact_frac = float(exact_frac_raw)
+    if not np.isfinite(exact_frac) or exact_frac < 0.999 or exact_frac > 1.0:
+        raise RuntimeError(
+            f"Compuerta B1 bloqueada: exact_match_fraction={exact_frac:.6f} en "
+            "sum_g_n_obs_vs_phot_g_n_cal incumple el umbral >= 0.999."
+        )
+
+    med_signed_raw = cal_rec.get("median_signed_diff")
+    if isinstance(med_signed_raw, bool) or not isinstance(med_signed_raw, (int, float, np.number)):
+        raise RuntimeError(
+            "Compuerta B1 bloqueada: median_signed_diff ausente o invalido en sum_g_n_obs_vs_phot_g_n_cal."
+        )
+    med_signed = float(med_signed_raw)
+    if not np.isfinite(med_signed) or med_signed != 0.0:
+        raise RuntimeError(
+            f"Compuerta B1 bloqueada: median_signed_diff={med_signed!r} en "
+            "sum_g_n_obs_vs_phot_g_n_cal debe ser exactamente 0.0."
+        )
+
+    if exact_frac < 1.0:
+        just = payload.get("accounting_exception_justification")
+        if not isinstance(just, str) or not just.strip():
+            raise RuntimeError(
+                "Compuerta B1 bloqueada: exact_match_fraction < 1.0 exige "
+                "'accounting_exception_justification' no vacia."
+            )
+
+    n_const_tot = int(b1b_metrics.get("n_constant_transits", 0) or 0)
+    n_var_tot = int(b1b_metrics.get("n_variable_transits", 0) or 0)
+    raw_xml = b1b_metrics.get("voparquet_xml_descriptions")
+    xml_desc = raw_xml if isinstance(raw_xml, Mapping) else None
+
+    audit_specs = (
+        (
+            "transit_proc_flags_bit_audit",
+            "transit_proc_flags",
+            int(rule.reject_transit_proc_bitmask),
+            set(rule.excluded_variability_like_proc_bits),
+        ),
+        (
+            "transit_acq_flags_bit_audit",
+            "transit_acq_flags",
+            int(rule.reject_transit_acq_bitmask),
+            set(rule.excluded_variability_like_acq_bits),
+        ),
+    )
+
+    for audit_key, col_name, reject_mask, excluded_bits in audit_specs:
+        if (reject_mask >> 32) != 0:
+            raise RuntimeError(
+                f"Compuerta B1 bloqueada: la mascara de {col_name} contiene bits >= 32 fuera de auditoria."
+            )
+        audit_rows = b1b_metrics.get(audit_key)
+        if not isinstance(audit_rows, Sequence) or isinstance(audit_rows, (str, bytes)):
+            raise RuntimeError(
+                f"Compuerta B1 bloqueada: '{audit_key}' ausente o invalido en b1b_metrics."
+            )
+        rows_by_bit: dict[int, Mapping[str, Any]] = {}
+        for row in audit_rows:
+            if not isinstance(row, Mapping) or "bit" not in row:
+                raise RuntimeError(
+                    f"Compuerta B1 bloqueada: fila malformada en '{audit_key}'."
+                )
+            rows_by_bit[int(row["bit"])] = row
+        if set(rows_by_bit.keys()) != set(range(32)):
+            raise RuntimeError(
+                f"Compuerta B1 bloqueada: '{audit_key}' debe cubrir exactamente los bits 0..31."
+            )
+
+        xml_var_bits = _extract_xml_variability_bits(xml_desc, col_name, audit_rows)
+
+        for bit in range(32):
+            row = rows_by_bit[bit]
+            n_act = int(row.get("n_active", 0))
+
+            if "n_co_hard_invalid" in row:
+                co_inv = int(row["n_co_hard_invalid"])
+                recalc_frac = (float(co_inv) / float(n_act)) if n_act > 0 else 0.0
+                if row.get("frac_hard_invalid_when_active") is not None:
+                    stored_frac = float(row["frac_hard_invalid_when_active"])
+                    if abs(stored_frac - recalc_frac) > 1.0e-6:
+                        raise RuntimeError(
+                            f"Compuerta B1 bloqueada: frac_hard_invalid_when_active inconsistente "
+                            f"en {col_name} bit {bit} ({stored_frac} vs {recalc_frac})."
+                        )
+                frac_inv = recalc_frac
+            else:
+                frac_inv = float(row.get("frac_hard_invalid_when_active", 0.0))
+
+            if (
+                "rate_variable" in row
+                and "rate_constant" in row
+                and n_var_tot > 0
+                and n_const_tot > 0
+            ):
+                kv_rec = int(round(float(row["rate_variable"]) * float(n_var_tot)))
+                kc_rec = int(round(float(row["rate_constant"]) * float(n_const_tot)))
+                rr_rec, low_rec, high_rec = _compute_rate_ratio_ci95(
+                    kv_rec, n_var_tot, kc_rec, n_const_tot
+                )
+                for key_f, expected_f in (
+                    ("enrichment_var_over_const", rr_rec),
+                    ("rr_var_over_const_ci95_low", low_rec),
+                    ("rr_var_over_const_ci95_high", high_rec),
+                ):
+                    if key_f in row:
+                        actual_v = row[key_f]
+                        if (actual_v is None) != (expected_f is None):
+                            raise RuntimeError(
+                                f"Compuerta B1 bloqueada: '{key_f}' inconsistente en {col_name} bit {bit}."
+                            )
+                        if actual_v is not None and expected_f is not None:
+                            if abs(float(actual_v) - float(expected_f)) > 1.0e-6 * max(
+                                1.0, abs(float(expected_f))
+                            ):
+                                raise RuntimeError(
+                                    f"Compuerta B1 bloqueada: '{key_f}' alterado en {col_name} bit {bit} "
+                                    f"({actual_v} vs {expected_f})."
+                                )
+                rr, ci_low, ci_high = rr_rec, low_rec, high_rec
+            else:
+                rr = row.get("enrichment_var_over_const")
+                ci_low = row.get("rr_var_over_const_ci95_low")
+                ci_high = row.get("rr_var_over_const_ci95_high")
+
+            bit_rejected = (reject_mask & (1 << bit)) != 0
+            is_var_protected = (
+                n_act >= 1
+                and rr is not None
+                and ci_low is not None
+                and float(rr) > 1.5
+                and float(ci_low) > 1.2
+            ) or (bit in xml_var_bits)
+
+            if is_var_protected:
+                if bit not in excluded_bits:
+                    raise RuntimeError(
+                        f"Compuerta B1 bloqueada: bit {bit} de {col_name} enriquecido en "
+                        "variabilidad debe constar en excluded_variability_like_*_bits."
+                    )
+                if bit_rejected:
+                    raise RuntimeError(
+                        f"Compuerta B1 bloqueada: bit {bit} de {col_name} protegido por "
+                        "variabilidad no puede incluirse en reject_transit_*_bitmask."
+                    )
+
+            if bit_rejected:
+                if n_act < 1 or frac_inv <= 0.10:
+                    raise RuntimeError(
+                        f"Compuerta B1 bloqueada: bit {bit} de {col_name} en "
+                        f"reject_transit_*_bitmask incumple frac_hard_invalid_when_active > 0.10 ({frac_inv})."
+                    )
+                if rr is None or float(rr) > 1.5:
+                    raise RuntimeError(
+                        f"Compuerta B1 bloqueada: bit {bit} de {col_name} en "
+                        f"reject_transit_*_bitmask incumple RR <= 1.5 ({rr})."
+                    )
+                if ci_high is None or float(ci_high) > 2.0:
+                    raise RuntimeError(
+                        f"Compuerta B1 bloqueada: bit {bit} de {col_name} en "
+                        f"reject_transit_*_bitmask incumple ci95_high <= 2.0 ({ci_high})."
+                    )
+
+
+def _verify_b1_gate_payload(
+    payload: Mapping[str, Any],
+    *,
+    expected_manifest_sha256: str | None,
+) -> PhotometryRejectionRule:
+    """Ejecuta las 8 verificaciones duras de la compuerta B1 -> S0 sin fallback a `proposed_rule`."""
+    # 1. Exigir frozen_rule como Mapping no nulo (NUNCA caer a proposed_rule)
+    raw_rule = payload.get("frozen_rule")
+    if not isinstance(raw_rule, Mapping):
+        raise RuntimeError(
+            "Compuerta B1 bloqueada: 'frozen_rule' ausente o nula en scal_validation_b1.json "
+            "(prohibido fallback a 'proposed_rule'; regla sigue en pending_human_review)."
+        )
+
+    # 2. Exigir rule_status in ("provisional_pre_flux", "frozen")
+    raw_status = raw_rule.get("rule_status")
+    if raw_status not in ("provisional_pre_flux", "frozen"):
+        raise RuntimeError(
+            f"Compuerta B1 bloqueada: PhotometryRejectionRule tiene rule_status={raw_status!r} "
+            "(se requiere 'provisional_pre_flux' o 'frozen')."
+        )
+    rule = PhotometryRejectionRule.from_dict(raw_rule)
+
+    # 3. Exigir b1a_passed is True, b1b_audit_complete is True y gate_b1_passed is True
+    if payload.get("b1a_passed") is not True:
+        raise RuntimeError(
+            "Compuerta B1 bloqueada: 'b1a_passed' debe ser True antes de ejecutar S0 en S_dev."
+        )
+    if payload.get("b1b_audit_complete") is not True:
+        raise RuntimeError(
+            "Compuerta B1 bloqueada: 'b1b_audit_complete' debe ser True antes de ejecutar S0 en S_dev."
+        )
+    if payload.get("gate_b1_passed") is not True:
+        raise RuntimeError(
+            "Compuerta B1 bloqueada: 'gate_b1_passed' debe ser True en scal_validation_b1.json."
+        )
+
+    # 4. Verificar manifest_sha256 (y partition_manifest_sha256 si existe)
+    b1_sha = payload.get("manifest_sha256")
+    part_sha = payload.get("partition_manifest_sha256")
+    if part_sha is not None and b1_sha != part_sha:
+        raise RuntimeError(
+            f"Compuerta B1 bloqueada: manifest_sha256 ({b1_sha!r}) no coincide con "
+            f"partition_manifest_sha256 ({part_sha!r})."
+        )
+    if expected_manifest_sha256 is not None:
+        if b1_sha != expected_manifest_sha256:
+            raise RuntimeError(
+                f"Compuerta B1 bloqueada: manifest_sha256 en B1 ({b1_sha!r}) no coincide "
+                f"con EXPECTED_MANIFEST_SHA256 ({expected_manifest_sha256!r})."
+            )
+        if part_sha is not None and part_sha != expected_manifest_sha256:
+            raise RuntimeError(
+                f"Compuerta B1 bloqueada: partition_manifest_sha256 en B1 ({part_sha!r}) no coincide "
+                f"con EXPECTED_MANIFEST_SHA256 ({expected_manifest_sha256!r})."
+            )
+
+    # 5. Verificar b1_frozen_rule_sha256 == rule.compute_sha256()
+    expected_rule_sha = rule.compute_sha256()
+    actual_rule_sha = payload.get("b1_frozen_rule_sha256")
+    if not isinstance(actual_rule_sha, str) or actual_rule_sha != expected_rule_sha:
+        raise RuntimeError(
+            f"Compuerta B1 bloqueada: 'b1_frozen_rule_sha256' ({actual_rule_sha!r}) "
+            f"no coincide con el SHA-256 canonico de frozen_rule ({expected_rule_sha!r})."
+        )
+
+    # 6 y 7. Reconciliacion contable con signo y congruencia cuantitativa de bits
+    _verify_accounting_and_rule_congruence(payload, rule)
+
+    # 8. Metadatos obligatorios para corridas reales (is_synthetic is not True)
+    if payload.get("is_synthetic") is not True:
+        git_commit = payload.get("git_commit")
+        if not isinstance(git_commit, str) or not git_commit.strip():
+            raise RuntimeError(
+                "Compuerta B1 bloqueada (corrida real): 'git_commit' ausente o vacio."
+            )
+        git_dirty = payload.get("git_dirty")
+        if type(git_dirty) is not bool or git_dirty is not False:
+            raise RuntimeError(
+                f"Compuerta B1 bloqueada (corrida real): se exige git_dirty is False, recibido {git_dirty!r}."
+            )
+        pkg_ver = payload.get("package_version")
+        if not isinstance(pkg_ver, str) or not pkg_ver.strip():
+            raise RuntimeError(
+                "Compuerta B1 bloqueada (corrida real): 'package_version' ausente o vacio."
+            )
+        b1a_mode = payload.get("b1a_source_mode")
+        if b1a_mode not in ("rerun", "linked_artifact"):
+            raise RuntimeError(
+                f"Compuerta B1 bloqueada (corrida real): 'b1a_source_mode' invalido ({b1a_mode!r})."
+            )
+        if b1a_mode == "linked_artifact":
+            art_sha = payload.get("b1a_artifact_sha256")
+            if not isinstance(art_sha, str) or _HEX64_RE.fullmatch(art_sha) is None:
+                raise RuntimeError(
+                    "Compuerta B1 bloqueada (corrida real): 'linked_artifact' exige "
+                    "'b1a_artifact_sha256' hexadecimal de 64 caracteres."
+                )
+
+    return rule
+
+
 def freeze_b1_rejection_rule(
     b1_validation_json_path: Path | str,
     frozen_rule: PhotometryRejectionRule,
     *,
     output_json_path: Path | str | None = None,
+    accounting_exception_justification: str | None = None,
 ) -> dict[str, Any]:
-    """Registra una `PhotometryRejectionRule` con `rule_status == "frozen"` tras auditoria humana."""
+    """Valida y congela una `PhotometryRejectionRule` (`provisional_pre_flux` o `frozen`)."""
     if not isinstance(frozen_rule, PhotometryRejectionRule):
         raise TypeError("frozen_rule debe ser instancia de PhotometryRejectionRule.")
-    if frozen_rule.rule_status != "frozen":
+    if frozen_rule.rule_status not in ("provisional_pre_flux", "frozen"):
         raise ValueError(
-            "freeze_b1_rejection_rule exige frozen_rule.rule_status == 'frozen'."
+            "freeze_b1_rejection_rule exige frozen_rule.rule_status in "
+            "('provisional_pre_flux', 'frozen')."
         )
+    if accounting_exception_justification is not None and not isinstance(
+        accounting_exception_justification, str
+    ):
+        raise TypeError("accounting_exception_justification debe ser str o None.")
 
     in_path = Path(b1_validation_json_path)
-    payload = json.loads(in_path.read_text(encoding="utf-8"))
-    if payload.get("b1a_passed") is not True:
-        raise RuntimeError(
-            "No es posible activar gate_b1_passed: b1a_passed no es True en scal_validation_b1.json."
-        )
-    if payload.get("b1b_audit_complete") is not True:
-        raise RuntimeError(
-            "No es posible activar gate_b1_passed: b1b_audit_complete no es True en scal_validation_b1.json."
-        )
+    payload: dict[str, Any] = json.loads(in_path.read_text(encoding="utf-8"))
 
-    payload["frozen_rule"] = frozen_rule.to_dict()
-    payload["gate_b1_passed"] = True
+    candidate = dict(payload)
+    candidate["frozen_rule"] = frozen_rule.to_dict()
+    candidate["b1_frozen_rule_sha256"] = frozen_rule.compute_sha256()
+    if accounting_exception_justification is not None:
+        candidate["accounting_exception_justification"] = accounting_exception_justification
+    candidate["gate_b1_passed"] = True
+
+    _verify_b1_gate_payload(candidate, expected_manifest_sha256=None)
 
     dest = Path(output_json_path) if output_json_path is not None else in_path
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        json.dumps(candidate, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-    return payload
+    return candidate
 
 
 # ---------------------------------------------------------------------------
@@ -2225,48 +3158,18 @@ def freeze_b1_rejection_rule(
 def _verify_b1_gate_for_s0(
     b1_validation_json_path: Path | str,
     *,
-    expected_manifest_sha256: str | None,
+    expected_manifest_sha256: str | None = EXPECTED_MANIFEST_SHA256,
 ) -> tuple[dict[str, Any], PhotometryRejectionRule]:
     b1_path = Path(b1_validation_json_path)
     if not b1_path.exists():
         raise RuntimeError(
             f"Compuerta B1 bloqueada: no existe el archivo {b1_path}."
         )
-    payload = json.loads(b1_path.read_text(encoding="utf-8"))
-
-    if expected_manifest_sha256 is not None:
-        b1_sha = payload.get("manifest_sha256")
-        if b1_sha != expected_manifest_sha256:
-            raise RuntimeError(
-                f"Compuerta B1 bloqueada: manifest_sha256 en B1 ({b1_sha!r}) no coincide "
-                f"con EXPECTED_MANIFEST_SHA256 ({expected_manifest_sha256!r})."
-            )
-
-    if payload.get("b1a_passed") is not True:
-        raise RuntimeError(
-            "Compuerta B1 bloqueada: 'b1a_passed' debe ser True antes de ejecutar S0 en S_dev."
-        )
-
-    raw_rule = payload.get("frozen_rule")
-    if raw_rule is None:
-        raw_rule = payload.get("proposed_rule")
-    if not isinstance(raw_rule, Mapping):
-        raise RuntimeError(
-            "Compuerta B1 bloqueada: scal_validation_b1.json no contiene regla de rechazo."
-        )
-
-    rule = PhotometryRejectionRule.from_dict(raw_rule)
-    if rule.rule_status != "frozen":
-        raise RuntimeError(
-            f"Compuerta B1 bloqueada: PhotometryRejectionRule tiene rule_status={rule.rule_status!r} "
-            "(se requiere 'frozen' tras auditoria humana)."
-        )
-
-    if payload.get("gate_b1_passed") is not True:
-        raise RuntimeError(
-            "Compuerta B1 bloqueada: 'gate_b1_passed' es False en scal_validation_b1.json."
-        )
-
+    payload: dict[str, Any] = json.loads(b1_path.read_text(encoding="utf-8"))
+    rule = _verify_b1_gate_payload(
+        payload,
+        expected_manifest_sha256=expected_manifest_sha256,
+    )
     return payload, rule
 
 
@@ -3054,11 +3957,17 @@ def run_sdev_pretest_s0(
             if 10.0 <= abs(b_val) < 20.0
         ]
 
+        manifest_sha_s0 = manifest.compute_sha256()
+        provenance_s0 = _collect_runtime_provenance()
         summary_payload: dict[str, Any] = {
             "manifest_version": manifest.version,
-            "manifest_sha256": manifest.compute_sha256(),
+            "manifest_sha256": manifest_sha_s0,
+            "partition_manifest_sha256": manifest_sha_s0,
             "partition": "S_dev",
             "is_synthetic": bool(is_synthetic),
+            "package_version": provenance_s0["package_version"],
+            "git_commit": provenance_s0["git_commit"],
+            "git_dirty": provenance_s0["git_dirty"],
             "n_physical_pairs": len(physical_pairs),
             "n_components_evaluated": len(records_p3_all),
             "noise_params": {
@@ -3069,6 +3978,8 @@ def run_sdev_pretest_s0(
                 "is_provisional": bool(noise_params.is_provisional),
             },
             "b1_frozen_rule": frozen_rule.to_dict(),
+            "b1_frozen_rule_sha256": frozen_rule.compute_sha256(),
+            "b1_rule_status": frozen_rule.rule_status,
             "canonical_ephemeris_spec": {
                 "period_d": CANONICAL_S0_PERIOD_D,
                 "duty_cycle": CANONICAL_S0_DUTY_CYCLE,

@@ -337,6 +337,7 @@ class HTTPRangeFile(io.RawIOBase):
         self.size: int = self._probe_content_length()
         self._tail_start: int = self.size
         self._tail_bytes: bytes = b""
+        self._prefetched_ranges: list[tuple[int, int, bytes]] = []
         if tail_buffer_bytes > 0 and self.size > 0:
             fetch_len = min(int(tail_buffer_bytes), self.size)
             self._tail_start = self.size - fetch_len
@@ -412,6 +413,51 @@ class HTTPRangeFile(io.RawIOBase):
         self.num_range_requests += 1
         return data
 
+    def prefetch_byte_ranges(
+        self,
+        ranges: Sequence[tuple[int, int]],
+        max_gap_bytes: int = 65_536,
+    ) -> None:
+        """Precarga rangos `(start, end_inclusive)` fusionando huecos `<= max_gap_bytes`."""
+        if self.closed:
+            raise ValueError("Operacion sobre HTTPRangeFile cerrado.")
+        gap = int(max_gap_bytes)
+        if gap < 0:
+            raise ValueError("max_gap_bytes debe ser >= 0.")
+        if self.size <= 0 or not ranges:
+            self._prefetched_ranges = []
+            return
+
+        cleaned: list[tuple[int, int]] = []
+        for s_raw, e_raw in ranges:
+            s = max(0, int(s_raw))
+            e = min(self.size - 1, int(e_raw))
+            if e >= s:
+                cleaned.append((s, e))
+        if not cleaned:
+            self._prefetched_ranges = []
+            return
+
+        cleaned.sort(key=lambda pair: (pair[0], pair[1]))
+        merged: list[tuple[int, int]] = [cleaned[0]]
+        for s, e in cleaned[1:]:
+            cur_s, cur_e = merged[-1]
+            if s <= cur_e + 1 + gap:
+                merged[-1] = (cur_s, max(cur_e, e))
+            else:
+                merged.append((s, e))
+
+        prefetched: list[tuple[int, int, bytes]] = []
+        for ms, me in merged:
+            if ms >= self._tail_start and me < self.size and self._tail_bytes:
+                rel_a = ms - self._tail_start
+                rel_b = me + 1 - self._tail_start
+                prefetched.append((ms, me, self._tail_bytes[rel_a:rel_b]))
+            else:
+                data = self._fetch_range(ms, me)
+                prefetched.append((ms, me, data))
+        self._prefetched_ranges = prefetched
+
     def readable(self) -> bool:
         return True
 
@@ -461,7 +507,16 @@ class HTTPRangeFile(io.RawIOBase):
             self._pos = end_excl
             return chunk
 
-        chunk = self._fetch_range(start, end_excl - 1)
+        end_incl = end_excl - 1
+        for ps, pe, pdata in self._prefetched_ranges:
+            if start >= ps and end_incl <= pe:
+                rel_a = start - ps
+                rel_b = end_excl - ps
+                chunk = pdata[rel_a:rel_b]
+                self._pos = end_excl
+                return chunk
+
+        chunk = self._fetch_range(start, end_incl)
         self._pos = end_excl
         return chunk
 
@@ -618,10 +673,14 @@ class _SyntheticArrowSchema:
         self,
         names: Sequence[str],
         metadata: Mapping[bytes, bytes] | None = None,
+        dtypes: Mapping[str, str] | None = None,
     ) -> None:
         self.names = list(names)
         self.metadata: dict[bytes, bytes] = dict(metadata or {})
-        self._fields = {n: _SyntheticSchemaField(n) for n in self.names}
+        dtype_map = dict(dtypes or {})
+        self._fields = {
+            n: _SyntheticSchemaField(n, dtype_map.get(n, "scalar")) for n in self.names
+        }
 
     def __iter__(self) -> Iterable[_SyntheticSchemaField]:
         return iter(self._fields.values())
@@ -634,9 +693,13 @@ class _SyntheticColumnView:
     """Vista 1D de columna para `SyntheticVOParquetTable`."""
 
     def __init__(self, values: np.ndarray | Sequence[Any]) -> None:
-        self._list = values.tolist() if isinstance(values, np.ndarray) else list(values)
-        self._arr = np.asarray(values)
-        self.type = "scalar"
+        if isinstance(values, np.ndarray):
+            self._arr = values
+            self._list = values.tolist()
+        else:
+            self._list = list(values)
+            self._arr = np.asarray(self._list)
+        self.type = str(self._arr.dtype)
         self.null_count = sum(1 for v in self._list if v is None)
         self.is_null = self.null_count > 0
 
@@ -650,6 +713,8 @@ class _SyntheticColumnView:
     def slice(self, offset: int, length: int | None = None) -> _SyntheticColumnView:
         start = int(offset)
         stop = len(self._list) if length is None else min(len(self._list), start + int(length))
+        if self._arr.dtype != object:
+            return _SyntheticColumnView(self._arr[start:stop])
         return _SyntheticColumnView(self._list[start:stop])
 
 
@@ -691,31 +756,49 @@ class SyntheticVOParquetTable:
         meta: dict[bytes, bytes] = dict(extra_metadata or {})
         if xml_metadata is not None:
             meta[b"IVOA.VOTable-Parquet.content"] = bytes(xml_metadata)
-        self.schema_arrow = _SyntheticArrowSchema(self.column_names, meta)
+        self.schema_arrow = _SyntheticArrowSchema(
+            self.column_names,
+            meta,
+            dtypes={k: col.type for k, col in self._cols.items()},
+        )
         self.schema = self.schema_arrow
 
     def __getitem__(self, col_name: str) -> _SyntheticColumnView:
         return self._cols[col_name]
 
     def slice(self, offset: int, length: int | None = None) -> SyntheticVOParquetTable:
+        sliced_cols: dict[str, np.ndarray | Sequence[Any]] = {}
+        for k, v in self._cols.items():
+            sub = v.slice(offset, length)
+            sliced_cols[k] = sub.to_numpy() if sub.to_numpy().dtype != object else sub.to_pylist()
         return SyntheticVOParquetTable(
-            {k: v.slice(offset, length).to_pylist() for k, v in self._cols.items()},
+            sliced_cols,
             extra_metadata=self.schema_arrow.metadata,
         )
 
     def filter_mask(self, mask: np.ndarray) -> SyntheticVOParquetTable:
-        m_list = np.asarray(mask, dtype=bool).tolist()
+        m_arr = np.asarray(mask, dtype=bool)
+        m_list = m_arr.tolist()
+        filtered_cols: dict[str, np.ndarray | Sequence[Any]] = {}
+        for k, v in self._cols.items():
+            if v.to_numpy().dtype != object:
+                filtered_cols[k] = v.to_numpy()[m_arr]
+            else:
+                filtered_cols[k] = [val for val, keep in zip(v.to_pylist(), m_list) if keep]
         return SyntheticVOParquetTable(
-            {
-                k: [val for val, keep in zip(v.to_pylist(), m_list) if keep]
-                for k, v in self._cols.items()
-            },
+            filtered_cols,
             extra_metadata=self.schema_arrow.metadata,
         )
 
     def select_columns(self, columns: Sequence[str]) -> SyntheticVOParquetTable:
+        selected_cols: dict[str, np.ndarray | Sequence[Any]] = {}
+        for c in columns:
+            col_v = self._cols[c]
+            selected_cols[c] = (
+                col_v.to_numpy() if col_v.to_numpy().dtype != object else col_v.to_pylist()
+            )
         return SyntheticVOParquetTable(
-            {c: self._cols[c].to_pylist() for c in columns},
+            selected_cols,
             extra_metadata=self.schema_arrow.metadata,
         )
 
@@ -743,8 +826,15 @@ class SyntheticVOParquetTable:
         for t in tbl_list[1:]:
             if t.column_names != names:
                 raise ValueError("Columnas incompatibles al concatenar tablas sinteticas.")
+        merged_cols: dict[str, np.ndarray | Sequence[Any]] = {}
+        for n in names:
+            dtypes_n = {t[n].to_numpy().dtype for t in tbl_list}
+            if object not in dtypes_n and len(dtypes_n) == 1:
+                merged_cols[n] = np.concatenate([t[n].to_numpy() for t in tbl_list])
+            else:
+                merged_cols[n] = [v for t in tbl_list for v in t[n].to_pylist()]
         return cls(
-            {n: [v for t in tbl_list for v in t[n].to_pylist()] for n in names},
+            merged_cols,
             extra_metadata=tbl_list[0].schema_arrow.metadata,
         )
 
@@ -822,12 +912,14 @@ def extract_voparquet_xml_descriptions(parquet_file: Any) -> dict[str, dict[str,
                 if not name:
                     continue
                 desc_text = ""
+                null_attr = ""
                 options: list[dict[str, str]] = []
                 for child in elem:
                     ctag = _strip_xml_ns(child.tag)
                     if ctag == "DESCRIPTION" and child.text:
                         desc_text = " ".join(child.text.split())
                     elif ctag == "VALUES":
+                        null_attr = child.attrib.get("null", "").strip()
                         for opt in child:
                             if _strip_xml_ns(opt.tag) == "OPTION":
                                 options.append(
@@ -836,7 +928,7 @@ def extract_voparquet_xml_descriptions(parquet_file: Any) -> dict[str, dict[str,
                                         "value": opt.attrib.get("value", ""),
                                     }
                                 )
-                descriptions[name] = {
+                field_entry: dict[str, Any] = {
                     "description": desc_text,
                     "unit": elem.attrib.get("unit", ""),
                     "datatype": elem.attrib.get("datatype", ""),
@@ -844,6 +936,9 @@ def extract_voparquet_xml_descriptions(parquet_file: Any) -> dict[str, dict[str,
                     "arraysize": elem.attrib.get("arraysize", ""),
                     "options": options,
                 }
+                if null_attr:
+                    field_entry["null_value"] = null_attr
+                descriptions[name] = field_entry
 
     # Respaldo sobre metadata individual de campos Arrow si alguna columna no estaba en XML
     for field in schema:
@@ -1115,10 +1210,14 @@ def normalize_epoch_photometry_table(
             "g_n_obs": _to_int64_with_sentinel(table["g_n_obs"], null_sentinel=-1),
             "transit_acq_flags": _to_int64_with_sentinel(
                 table["transit_acq_flags"], null_sentinel=0
-            ),
+            )
+            if "transit_acq_flags" in col_names
+            else np.zeros(n_rows_s, dtype=np.int64),
             "transit_proc_flags": _to_int64_with_sentinel(
                 table["transit_proc_flags"], null_sentinel=0
-            ),
+            )
+            if "transit_proc_flags" in col_names
+            else np.zeros(n_rows_s, dtype=np.int64),
         }
         if "phot_ccd_proc_flags" in col_names:
             out_synth["phot_ccd_proc_flags"] = _to_int64_with_sentinel(
@@ -1154,10 +1253,14 @@ def normalize_epoch_photometry_table(
             "g_n_obs": _to_int64_with_sentinel(table["g_n_obs"], null_sentinel=-1),
             "transit_acq_flags": _to_int64_with_sentinel(
                 table["transit_acq_flags"], null_sentinel=0
-            ),
+            )
+            if "transit_acq_flags" in col_names
+            else np.zeros(n_rows, dtype=np.int64),
             "transit_proc_flags": _to_int64_with_sentinel(
                 table["transit_proc_flags"], null_sentinel=0
-            ),
+            )
+            if "transit_proc_flags" in col_names
+            else np.zeros(n_rows, dtype=np.int64),
         }
         if "phot_ccd_proc_flags" in col_names:
             ccd_col = table["phot_ccd_proc_flags"]
@@ -1192,10 +1295,14 @@ def normalize_epoch_photometry_table(
         "g_n_obs": _to_int64_with_sentinel(_flatten_1d("g_n_obs"), null_sentinel=-1),
         "transit_acq_flags": _to_int64_with_sentinel(
             _flatten_1d("transit_acq_flags"), null_sentinel=0
-        ),
+        )
+        if "transit_acq_flags" in col_names
+        else np.zeros(n_transits_total, dtype=np.int64),
         "transit_proc_flags": _to_int64_with_sentinel(
             _flatten_1d("transit_proc_flags"), null_sentinel=0
-        ),
+        )
+        if "transit_proc_flags" in col_names
+        else np.zeros(n_transits_total, dtype=np.int64),
     }
 
     if "phot_ccd_proc_flags" in col_names:
@@ -1495,6 +1602,7 @@ class GaiaDR4VOParquetClient:
         self.total_bytes_downloaded: int = 0
         self.total_range_requests: int = 0
         self._listing_memo: dict[tuple[str, str], dict[str, Any]] = {}
+        self._schema_xml_memo: dict[str, tuple[tuple[str, ...], dict[str, dict[str, Any]]]] = {}
 
     def close(self) -> None:
         if self._owns_session and self._session is not None:
@@ -1626,16 +1734,59 @@ class GaiaDR4VOParquetClient:
         key: str,
     ) -> tuple[tuple[str, ...], dict[str, dict[str, Any]]]:
         """Lee unicamente el footer Parquet de `key` y devuelve nombres de columna y XML."""
+        _check_forbidden_path(key)
+        memo_key = key.lstrip("/")
+        if memo_key in self._schema_xml_memo:
+            return self._schema_xml_memo[memo_key]
         pf, rf = self.open_parquet_file(key)
         try:
             names = tuple(pf.schema_arrow.names)
             xml_desc = extract_voparquet_xml_descriptions(pf)
-            return names, xml_desc
+            result = (names, xml_desc)
+            self._schema_xml_memo[memo_key] = result
+            return result
         finally:
             if rf is not None:
                 self.total_bytes_downloaded += rf.bytes_downloaded
                 self.total_range_requests += rf.num_range_requests
                 rf.close()
+
+    @staticmethod
+    def _prefetch_row_group_columns(
+        pf: Any,
+        rf: HTTPRangeFile | None,
+        rg_idx: int,
+        final_cols: Sequence[str],
+    ) -> None:
+        """Precarga los byte ranges de `final_cols` en `rg_idx` cuando `rf` es remoto."""
+        if rf is None or isinstance(pf, SyntheticVOParquetTable) or not hasattr(pf, "metadata"):
+            return
+        rg_meta = pf.metadata.row_group(int(rg_idx))
+        wanted_set = set(final_cols)
+        ranges: list[tuple[int, int]] = []
+        for c_idx in range(rg_meta.num_columns):
+            col_meta = rg_meta.column(c_idx)
+            path = str(col_meta.path_in_schema)
+            root_col = path.split(".", 1)[0]
+            if path not in wanted_set and root_col not in wanted_set:
+                continue
+            offsets: list[int] = []
+            if (
+                getattr(col_meta, "has_dictionary_page", False)
+                and col_meta.dictionary_page_offset is not None
+            ):
+                offsets.append(int(col_meta.dictionary_page_offset))
+            if col_meta.data_page_offset is not None:
+                offsets.append(int(col_meta.data_page_offset))
+            if not offsets and col_meta.file_offset is not None:
+                offsets.append(int(col_meta.file_offset))
+            if offsets:
+                start_off = min(offsets)
+                comp_size = int(col_meta.total_compressed_size)
+                if comp_size > 0:
+                    ranges.append((start_off, start_off + comp_size - 1))
+        if ranges:
+            rf.prefetch_byte_ranges(ranges)
 
     def read_key_columns(
         self,
@@ -1668,6 +1819,7 @@ class GaiaDR4VOParquetClient:
             rgs = _select_overlapping_row_groups_by_source_id(pf, target_arr)
             pieces: list[Any] = []
             for rg_idx in rgs:
+                self._prefetch_row_group_columns(pf, rf, rg_idx, final_cols)
                 piece = filter_table_by_source_ids(
                     pf.read_row_group(rg_idx, columns=final_cols),
                     target_arr,
@@ -1745,6 +1897,7 @@ class GaiaDR4VOParquetClient:
             for rg_idx in rg_list:
                 if rg_idx < start_row_group:
                     continue
+                self._prefetch_row_group_columns(pf, rf, rg_idx, final_cols)
                 tbl = pf.read_row_group(rg_idx, columns=final_cols)
                 if target_arr is not None:
                     tbl = filter_table_by_source_ids(tbl, target_arr)
@@ -2441,8 +2594,324 @@ def reconstruct_scan_angle_rad(
 
 
 # ---------------------------------------------------------------------------
-# 5. Regla serializable y mapeo exacto a `rejected_by_photometry` (sin flujos)
+# 5. Regla serializable, diagnostico de bits altos 15-31 y mapeo a `rejected_by_photometry`
 # ---------------------------------------------------------------------------
+
+_VALID_RULE_STATUSES: tuple[str, ...] = (
+    "pending_human_review",
+    "provisional_pre_flux",
+    "frozen",
+)
+_VALID_HIGH_BITS_POLICIES: tuple[str, ...] = (
+    "none",
+    "unsigned_32bit_mask",
+    "hard_invalid",
+)
+_HIGH_BITS_15_31_MASK_I64: np.int64 = np.int64(0xFFFF8000)
+_HIGH_BITS_15_31_MASK_U64: np.uint64 = np.uint64(0xFFFF8000)
+_UNSIGNED_32BIT_MASK_I64: np.int64 = np.int64(0xFFFFFFFF)
+_INT_DECIMAL_RE = re.compile(r"[+-]?\d+")
+_INT_HEX_RE = re.compile(r"[+-]?0[xX][0-9a-fA-F]+")
+_XML_HIGH_BIT_MENTION_RE = re.compile(
+    r"\bbit[s]?\s*(?:1[5-9]|2[0-9]|3[01])\b"
+    r"|\bbit[s]?\s*\d{1,2}\s*(?:\.\.|-|to|a)\s*(?:1[5-9]|2[0-9]|3[01])\b",
+    flags=re.IGNORECASE,
+)
+_XML_SENTINEL_MENTION_RE = re.compile(
+    r"\b(?:sentinel|centinela|null\s+value|missing\s+value)\b",
+    flags=re.IGNORECASE,
+)
+_SIGNED_32_OR_NARROWER_DTYPES: frozenset[str] = frozenset(
+    {"int32", "int16", "int8", "int", "short", "i4", "<i4", ">i4", "i2", "<i2", ">i2"}
+)
+
+
+def _parse_optional_int_literal(text: str) -> int | None:
+    s = text.strip()
+    if not s:
+        return None
+    if _INT_DECIMAL_RE.fullmatch(s) is not None:
+        return int(s, 10)
+    if _INT_HEX_RE.fullmatch(s) is not None:
+        return int(s, 16)
+    return None
+
+
+def get_column_raw_dtype_str(table: Any, col_name: str) -> str:
+    """Captura el dtype crudo (`int32`, `int64`, `uint64`, etc.) antes de castear a `int64`."""
+    if not isinstance(col_name, str) or not col_name.strip():
+        raise ValueError("col_name debe ser un string no vacio.")
+
+    if isinstance(table, SyntheticVOParquetTable):
+        if col_name not in table.column_names:
+            raise KeyError(f"Columna {col_name!r} no existe en SyntheticVOParquetTable.")
+        arr_s = table[col_name].to_numpy(zero_copy_only=False)
+        if arr_s.dtype != object:
+            return str(arr_s.dtype)
+        for item in table[col_name].to_pylist():
+            if isinstance(item, np.ndarray) and item.dtype != object:
+                return str(item.dtype)
+            if isinstance(item, np.generic):
+                return str(item.dtype)
+        return "object"
+
+    if isinstance(table, Mapping):
+        if col_name not in table:
+            raise KeyError(f"Columna {col_name!r} no existe en mapping.")
+        return str(np.asarray(table[col_name]).dtype)
+
+    schema_obj = (
+        table.schema_arrow
+        if hasattr(table, "schema_arrow")
+        else (table.schema if hasattr(table, "schema") else None)
+    )
+    if schema_obj is not None and hasattr(schema_obj, "field"):
+        names_seq = list(schema_obj.names) if hasattr(schema_obj, "names") else []
+        if names_seq and col_name not in names_seq:
+            raise KeyError(f"Columna {col_name!r} no existe en esquema ({names_seq!r}).")
+        field = schema_obj.field(col_name)
+        dtype = field.type
+        while hasattr(dtype, "value_type"):
+            dtype = dtype.value_type
+        dtype_str = str(dtype)
+        if dtype_str != "scalar":
+            return dtype_str
+
+    if hasattr(table, "__getitem__"):
+        col = table[col_name]
+        if hasattr(col, "type"):
+            dtype_c = col.type
+            while hasattr(dtype_c, "value_type"):
+                dtype_c = dtype_c.value_type
+            if str(dtype_c) != "scalar":
+                return str(dtype_c)
+        if hasattr(col, "to_numpy"):
+            return str(col.to_numpy(zero_copy_only=False).dtype)
+        return str(np.asarray(col).dtype)
+
+    raise TypeError(
+        f"No fue posible extraer dtype crudo de {col_name!r} en objeto {type(table).__name__}."
+    )
+
+
+def _parse_xml_high_bits_info(
+    xml_field_meta: Mapping[str, Any] | str | None,
+) -> tuple[bool, bool]:
+    """Devuelve `(xml_documents_high_bits, xml_documents_sentinel)` desde metadatos XML ESA."""
+    if xml_field_meta is None:
+        return False, False
+    if isinstance(xml_field_meta, str):
+        desc = xml_field_meta
+        options: Sequence[Any] = ()
+        null_val = ""
+    elif isinstance(xml_field_meta, Mapping):
+        desc = str(xml_field_meta.get("description", ""))
+        raw_opts = xml_field_meta.get("options", ())
+        options = raw_opts if isinstance(raw_opts, Sequence) and not isinstance(raw_opts, (str, bytes)) else ()
+        null_val = str(
+            xml_field_meta.get("null_value", xml_field_meta.get("null", ""))
+        ).strip()
+    else:
+        return False, False
+
+    docs_high = False
+    docs_sentinel = bool(null_val)
+
+    if _XML_HIGH_BIT_MENTION_RE.search(desc) is not None:
+        docs_high = True
+    for hex_tok in _INT_HEX_RE.findall(desc):
+        parsed_h = _parse_optional_int_literal(hex_tok)
+        if parsed_h is not None and parsed_h > 0 and (parsed_h & 0xFFFF8000) != 0:
+            docs_high = True
+    if _XML_SENTINEL_MENTION_RE.search(desc) is not None:
+        docs_sentinel = True
+
+    for opt in options:
+        if not isinstance(opt, Mapping):
+            continue
+        opt_name = str(opt.get("name", ""))
+        opt_val_str = str(opt.get("value", ""))
+        if _XML_HIGH_BIT_MENTION_RE.search(opt_name) is not None:
+            docs_high = True
+        if (
+            _XML_SENTINEL_MENTION_RE.search(opt_name) is not None
+            or opt_name.strip().lower() in ("sentinel", "centinela", "null", "missing")
+        ):
+            docs_sentinel = True
+        parsed_v = _parse_optional_int_literal(opt_val_str)
+        if parsed_v is not None:
+            if parsed_v < 0:
+                docs_sentinel = True
+            elif (15 <= parsed_v <= 31) or ((parsed_v & 0xFFFF8000) != 0):
+                docs_high = True
+
+    return docs_high, docs_sentinel
+
+
+class HighBits15To31Accumulator:
+    """Acumulador streaming O(1) en RAM para inspeccionar bits 15-31 y signo crudo."""
+
+    def __init__(
+        self,
+        *,
+        xml_field_meta: Mapping[str, Any] | str | None = None,
+    ) -> None:
+        self._xml_field_meta: Mapping[str, Any] | str | None = (
+            dict(xml_field_meta)
+            if isinstance(xml_field_meta, Mapping)
+            else xml_field_meta
+        )
+        self._raw_dtypes_seen: list[str] = []
+        self.n_total: int = 0
+        self.n_negative: int = 0
+        self.n_any_bit_15_31: int = 0
+        self.n_all_bits_15_31_set: int = 0
+        self._n_neg_sign_ext_compatible: int = 0
+        self._n_pos_any_bit_15_31: int = 0
+        self._sample_unique: list[int] = []
+
+    def set_xml_field_meta(
+        self,
+        xml_field_meta: Mapping[str, Any] | str | None,
+    ) -> None:
+        self._xml_field_meta = (
+            dict(xml_field_meta)
+            if isinstance(xml_field_meta, Mapping)
+            else xml_field_meta
+        )
+
+    def update(self, raw_flags: Any, raw_dtype_str: str) -> None:
+        dtype_s = str(raw_dtype_str).strip() if raw_dtype_str is not None else ""
+        if not dtype_s:
+            dtype_s = "unknown"
+        if dtype_s not in self._raw_dtypes_seen:
+            self._raw_dtypes_seen.append(dtype_s)
+
+        dtype_low = dtype_s.lower()
+        is_unsigned = dtype_low.startswith("u") or (
+            isinstance(raw_flags, np.ndarray)
+            and np.issubdtype(raw_flags.dtype, np.unsignedinteger)
+        )
+
+        if is_unsigned:
+            if hasattr(raw_flags, "to_pylist"):
+                u_arr = np.array(
+                    [0 if v is None else int(v) for v in raw_flags.to_pylist()],
+                    dtype=np.uint64,
+                )
+            else:
+                arr_raw = np.asarray(raw_flags)
+                if arr_raw.ndim != 1:
+                    raise ValueError(
+                        f"Se esperaba vector 1D de banderas, recibido shape={arr_raw.shape}."
+                    )
+                if arr_raw.dtype == object:
+                    u_arr = np.array(
+                        [0 if v is None else int(v) for v in arr_raw.tolist()],
+                        dtype=np.uint64,
+                    )
+                else:
+                    u_arr = np.asarray(arr_raw, dtype=np.uint64)
+            if u_arr.size == 0:
+                return
+            self.n_total += int(u_arr.size)
+            high_u = u_arr & _HIGH_BITS_15_31_MASK_U64
+            any_m = high_u != np.uint64(0)
+            all_m = high_u == _HIGH_BITS_15_31_MASK_U64
+            n_any_u = int(np.sum(any_m))
+            self.n_any_bit_15_31 += n_any_u
+            self._n_pos_any_bit_15_31 += n_any_u
+            self.n_all_bits_15_31_set += int(np.sum(all_m))
+            uniq_u = np.unique(u_arr)[:10]
+            self._sample_unique = sorted(
+                set(self._sample_unique) | {int(x) for x in uniq_u.tolist()}
+            )[:10]
+            return
+
+        i_arr = _extract_1d_bitflags(raw_flags)
+        if i_arr.size == 0:
+            return
+
+        self.n_total += int(i_arr.size)
+        neg_m = i_arr < 0
+        n_neg = int(np.sum(neg_m))
+        self.n_negative += n_neg
+
+        high_i = i_arr & _HIGH_BITS_15_31_MASK_I64
+        any_m = high_i != 0
+        all_m = high_i == _HIGH_BITS_15_31_MASK_I64
+        self.n_any_bit_15_31 += int(np.sum(any_m))
+        self.n_all_bits_15_31_set += int(np.sum(all_m))
+        self._n_pos_any_bit_15_31 += int(np.sum((~neg_m) & any_m))
+
+        if n_neg > 0:
+            neg_vals = i_arr[neg_m]
+            in_i32_range = neg_vals >= -(np.int64(1) << 31)
+            if dtype_low in _SIGNED_32_OR_NARROWER_DTYPES:
+                compat = in_i32_range
+            else:
+                compat = in_i32_range & ((neg_vals >> 15) == -1)
+            self._n_neg_sign_ext_compatible += int(np.sum(compat))
+
+        uniq_i = np.unique(i_arr)[:10]
+        self._sample_unique = sorted(
+            set(self._sample_unique) | {int(x) for x in uniq_i.tolist()}
+        )[:10]
+
+    def finalize(self) -> dict[str, Any]:
+        if len(self._raw_dtypes_seen) == 0:
+            raw_dtype_out = "unknown"
+        elif len(self._raw_dtypes_seen) == 1:
+            raw_dtype_out = self._raw_dtypes_seen[0]
+        else:
+            raw_dtype_out = ",".join(self._raw_dtypes_seen)
+
+        xml_docs_high, xml_docs_sentinel = _parse_xml_high_bits_info(self._xml_field_meta)
+
+        if self.n_negative == 0 and self.n_any_bit_15_31 == 0:
+            detected_pattern = "clean"
+        elif self.n_negative > 0:
+            all_neg_compat = self._n_neg_sign_ext_compatible == self.n_negative
+            pos_high_ok = (self._n_pos_any_bit_15_31 == 0) or xml_docs_high
+            if all_neg_compat and pos_high_ok and (not xml_docs_sentinel):
+                detected_pattern = "sign_extension_int32_to_int64"
+            else:
+                detected_pattern = "sentinel_or_undocumented"
+        else:
+            if xml_docs_high and (not xml_docs_sentinel):
+                detected_pattern = "clean"
+            else:
+                detected_pattern = "sentinel_or_undocumented"
+
+        if detected_pattern == "clean":
+            recommended_policy = "none"
+        elif detected_pattern == "sign_extension_int32_to_int64":
+            recommended_policy = "unsigned_32bit_mask"
+        else:
+            recommended_policy = "hard_invalid"
+
+        return {
+            "raw_dtype": raw_dtype_out,
+            "n_total": int(self.n_total),
+            "n_negative": int(self.n_negative),
+            "n_any_bit_15_31": int(self.n_any_bit_15_31),
+            "n_all_bits_15_31_set": int(self.n_all_bits_15_31_set),
+            "sample_unique_raw_values": list(self._sample_unique),
+            "xml_documents_high_bits": bool(xml_docs_high),
+            "detected_pattern": detected_pattern,
+            "recommended_policy": recommended_policy,
+        }
+
+
+def inspect_high_bits_15_31(
+    raw_flags: Any,
+    raw_dtype_str: str,
+    xml_field_meta: Mapping[str, Any] | str | None = None,
+) -> dict[str, Any]:
+    """Inspecciona directamente bits altos 15-31 y extension de signo en un vector de banderas."""
+    acc = HighBits15To31Accumulator(xml_field_meta=xml_field_meta)
+    acc.update(raw_flags, raw_dtype_str)
+    return acc.finalize()
 
 
 @dataclass(frozen=True)
@@ -2452,7 +2921,7 @@ class PhotometryRejectionRule:
     Prohibido incluir bits asociados a variabilidad astrofisica o `VariEpochFlags`.
     """
 
-    rule_status: Literal["pending_human_review", "frozen"]
+    rule_status: Literal["pending_human_review", "provisional_pre_flux", "frozen"]
     reject_transit_proc_bitmask: int
     reject_transit_acq_bitmask: int
     require_g_n_obs_gt_zero: bool = True
@@ -2460,12 +2929,18 @@ class PhotometryRejectionRule:
     excluded_variability_like_proc_bits: tuple[int, ...] = ()
     excluded_variability_like_acq_bits: tuple[int, ...] = ()
     notes: str = ""
+    high_bits_15_31_policy: Literal["none", "unsigned_32bit_mask", "hard_invalid"] = "none"
 
     def __post_init__(self) -> None:
-        if self.rule_status not in ("pending_human_review", "frozen"):
+        if self.rule_status not in _VALID_RULE_STATUSES:
             raise ValueError(
                 f"rule_status invalido: {self.rule_status!r} "
-                "(se esperaba 'pending_human_review' o 'frozen')."
+                f"(se esperaba uno de {_VALID_RULE_STATUSES!r})."
+            )
+        if self.high_bits_15_31_policy not in _VALID_HIGH_BITS_POLICIES:
+            raise ValueError(
+                f"high_bits_15_31_policy invalida: {self.high_bits_15_31_policy!r} "
+                f"(se esperaba una de {_VALID_HIGH_BITS_POLICIES!r})."
             )
         if isinstance(self.reject_transit_proc_bitmask, bool) or not isinstance(
             self.reject_transit_proc_bitmask, (int, np.integer)
@@ -2522,11 +2997,30 @@ class PhotometryRejectionRule:
             "require_finite_time_and_positive_sigma": self.require_finite_time_and_positive_sigma,
             "excluded_variability_like_proc_bits": list(self.excluded_variability_like_proc_bits),
             "excluded_variability_like_acq_bits": list(self.excluded_variability_like_acq_bits),
+            "high_bits_15_31_policy": self.high_bits_15_31_policy,
             "notes": self.notes,
         }
 
+    def canonical_json(self) -> str:
+        """Serializacion JSON canonica y determinista de la regla."""
+        return json.dumps(
+            self.to_dict(),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+
+    def compute_sha256(self) -> str:
+        """Hash SHA-256 hexadecimal (64 chars) sobre `canonical_json()`."""
+        return hashlib.sha256(self.canonical_json().encode("ascii")).hexdigest()
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PhotometryRejectionRule:
+        high_policy = (
+            data["high_bits_15_31_policy"]
+            if "high_bits_15_31_policy" in data
+            else "none"
+        )
         return cls(
             rule_status=data["rule_status"],
             reject_transit_proc_bitmask=int(data["reject_transit_proc_bitmask"]),
@@ -2542,6 +3036,7 @@ class PhotometryRejectionRule:
                 int(b) for b in data.get("excluded_variability_like_acq_bits", ())
             ),
             notes=str(data.get("notes", "")),
+            high_bits_15_31_policy=high_policy,
         )
 
 
@@ -2636,9 +3131,18 @@ def map_dr4_rejected_by_photometry(
         rejected |= n_obs_null | (n_obs_f <= 0.0)
     if rule.require_finite_time_and_positive_sigma:
         rejected |= t_null | sig_null | (sig_f <= 0.0)
+
+    proc_eval = proc_i
+    acq_eval = acq_i
+    if rule.high_bits_15_31_policy == "unsigned_32bit_mask":
+        proc_eval = proc_i & _UNSIGNED_32BIT_MASK_I64
+        acq_eval = acq_i & _UNSIGNED_32BIT_MASK_I64
+    elif rule.high_bits_15_31_policy == "hard_invalid":
+        rejected |= (proc_i < 0) | ((proc_i & _HIGH_BITS_15_31_MASK_I64) != 0)
+
     if rule.reject_transit_proc_bitmask != 0:
-        rejected |= (proc_i & int(rule.reject_transit_proc_bitmask)) != 0
+        rejected |= (proc_eval & int(rule.reject_transit_proc_bitmask)) != 0
     if rule.reject_transit_acq_bitmask != 0:
-        rejected |= (acq_i & int(rule.reject_transit_acq_bitmask)) != 0
+        rejected |= (acq_eval & int(rule.reject_transit_acq_bitmask)) != 0
 
     return rejected

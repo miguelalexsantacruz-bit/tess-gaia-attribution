@@ -21,6 +21,11 @@ import numpy as np
 import pytest
 
 from tess_gaia_attribution.config import RUNTIME_PROFILES
+from tess_gaia_attribution.data import (
+    HighBits15To31Accumulator,
+    get_column_raw_dtype_str,
+    inspect_high_bits_15_31,
+)
 from tess_gaia_attribution.data.gaia_dr4_voparquet import (
     ALL_SOURCE_FLAGS_PREFIX,
     ALL_SOURCE_PHOTOMETRY_PREFIX,
@@ -48,10 +53,13 @@ from tess_gaia_attribution.data.gaia_dr4_voparquet import (
 from tess_gaia_attribution.diagnostics.s0_runner import (
     DEFAULT_PROVISIONAL_L1_NOISE,
     EXPECTED_MANIFEST_SHA256,
+    _compute_rate_ratio_ci95,
+    _verify_b1_gate_for_s0,
     build_canonical_s0_ephemeris_pair,
     deterministic_pair_t0_btjd,
     freeze_b1_rejection_rule,
     load_and_verify_partition_manifest,
+    propose_b1_rejection_rule_from_audit,
     run_scal_b1_validation,
     run_sdev_pretest_s0,
 )
@@ -884,16 +892,47 @@ def test_synthetic_b1_to_b2_hard_gate_deterministic_ephemeris_and_s0_end_to_end(
         assert b1_report["b1a_passed"] is True
         assert b1_report["b1b_audit_complete"] is True
         assert b1_report["proposed_rule"]["rule_status"] == "pending_human_review"
+        assert b1_report["frozen_rule"] is None
+        assert b1_report["b1_frozen_rule_sha256"] is None
         assert b1_report["gate_b1_passed"] is False
+        assert "parallel_transport_improvement_abs_dec_gt_60" in b1_report["b1a_metrics"]
+        tp_imp = b1_report["b1a_metrics"]["parallel_transport_improvement_abs_dec_gt_60"]
+        assert set(tp_imp.keys()) == {"median_ratio", "p99_ratio"}
+        tp_hi_med = b1_report["b1a_metrics"]["residuals_with_parallel_transport_abs_dec_gt_60"][
+            "median_abs_deg"
+        ]
+        tp_hi_p99 = b1_report["b1a_metrics"]["residuals_with_parallel_transport_abs_dec_gt_60"][
+            "p99_abs_deg"
+        ]
+        un_hi_med = b1_report["b1a_metrics"]["residuals_without_parallel_transport_abs_dec_gt_60"][
+            "median_abs_deg"
+        ]
+        un_hi_p99 = b1_report["b1a_metrics"]["residuals_without_parallel_transport_abs_dec_gt_60"][
+            "p99_abs_deg"
+        ]
+        if tp_hi_med is None or tp_hi_med <= 0.0:
+            assert tp_imp["median_ratio"] is None
+        else:
+            assert tp_imp["median_ratio"] == pytest.approx(un_hi_med / tp_hi_med)
+        if tp_hi_p99 is None or tp_hi_p99 <= 0.0:
+            assert tp_imp["p99_ratio"] is None
+        else:
+            assert tp_imp["p99_ratio"] == pytest.approx(un_hi_p99 / tp_hi_p99)
+        assert (
+            b1_report["b1b_metrics"]["high_bits_15_31_diagnostics"]["detected_pattern"]
+            == "clean"
+        )
         assert "SYNTHETIC B1 proc flags" in (
-            b1_report["b1b_metrics"]["voparquet_xml_descriptions"]["transit_proc_flags"]["description"]
+            b1_report["b1b_metrics"]["voparquet_xml_descriptions"]["EpochPhotometry"][
+                "transit_proc_flags"
+            ]["description"]
         )
 
         pairs_parquet = (tmp_path / "s0" / "s0_pairs_sdev.parquet") if _HAS_PYARROW else None
         summary_json = tmp_path / "s0" / "s0_summary.json"
 
-        # 4. Compuerta dura B1 -> B2: lanza RuntimeError mientras la regla no este 'frozen'
-        with pytest.raises(RuntimeError, match="pending_human_review|gate_b1_passed"):
+        # 4. Compuerta dura B1 -> B2: lanza RuntimeError mientras no exista frozen_rule valida
+        with pytest.raises(RuntimeError, match="frozen_rule"):
             run_sdev_pretest_s0(
                 manifest_path=manifest_path,
                 b1_validation_json_path=b1_json,
@@ -908,7 +947,7 @@ def test_synthetic_b1_to_b2_hard_gate_deterministic_ephemeris_and_s0_end_to_end(
         tampered_payload = json.loads(b1_json.read_text(encoding="utf-8"))
         tampered_payload["gate_b1_passed"] = True
         tampered_b1.write_text(json.dumps(tampered_payload), encoding="utf-8")
-        with pytest.raises(RuntimeError, match="pending_human_review"):
+        with pytest.raises(RuntimeError, match="frozen_rule"):
             run_sdev_pretest_s0(
                 manifest_path=manifest_path,
                 b1_validation_json_path=tampered_b1,
@@ -919,15 +958,17 @@ def test_synthetic_b1_to_b2_hard_gate_deterministic_ephemeris_and_s0_end_to_end(
                 is_synthetic=True,
             )
 
-        # 5. Congelar regla revisada y correr flujo SINTETICO completo de 2 pares (4 componentes)
+        # 5. Congelar regla revisada congruente con b1b_metrics y correr flujo SINTETICO completo
         reviewed_rule = PhotometryRejectionRule(
             rule_status="frozen",
-            reject_transit_proc_bitmask=(1 << 15),
-            reject_transit_acq_bitmask=(1 << 3),
-            notes="SYNTHETIC human-approved rule for offline S0 pipeline test",
+            reject_transit_proc_bitmask=0,
+            reject_transit_acq_bitmask=0,
+            high_bits_15_31_policy="none",
+            notes="SYNTHETIC human-approved congruent rule for offline S0 pipeline test",
         )
         frozen_payload = freeze_b1_rejection_rule(b1_json, reviewed_rule)
         assert frozen_payload["gate_b1_passed"] is True
+        assert frozen_payload["b1_frozen_rule_sha256"] == reviewed_rule.compute_sha256()
 
         s0_summary = run_sdev_pretest_s0(
             manifest_path=manifest_path,
@@ -1421,3 +1462,902 @@ def test_synthetic_adaptive_quadtree_region_stratification() -> None:
                 seen_ambig = True
             else:
                 assert not seen_ambig, f"Token no ambiguo {t} detras de prefijo ambiguo en {lst}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Pruebas SINTETICAS de Enmienda 2026-12-28 (Sub-bloque 2A.1)
+# ---------------------------------------------------------------------------
+
+
+def _build_synthetic_valid_b1_payload(
+    *,
+    rule: PhotometryRejectionRule | None = None,
+    is_synthetic: bool = True,
+) -> dict[str, Any]:
+    """Construye un payload B1 SINTETICO integro y congruente para pruebas de compuerta."""
+    from tess_gaia_attribution.diagnostics.s0_runner import _audit_bitmask_column
+
+    n_const = 1000
+    n_var = 200
+    n_tot = n_const + n_var
+    proc_flags = np.zeros(n_tot, dtype=np.int64)
+    acq_flags = np.zeros(n_tot, dtype=np.int64)
+    hard_inv = np.zeros(n_tot, dtype=bool)
+    is_const = np.zeros(n_tot, dtype=bool)
+    is_const[:n_const] = True
+    is_var = ~is_const
+    is_ecl = np.zeros(n_tot, dtype=bool)
+
+    proc_audit = _audit_bitmask_column(proc_flags, hard_inv, is_const, is_var, is_ecl)
+    acq_audit = _audit_bitmask_column(acq_flags, hard_inv, is_const, is_var, is_ecl)
+    ccd_audit = _audit_bitmask_column(proc_flags, hard_inv, is_const, is_var, is_ecl)
+
+    active_rule = (
+        rule
+        if rule is not None
+        else PhotometryRejectionRule(
+            rule_status="provisional_pre_flux",
+            reject_transit_proc_bitmask=0,
+            reject_transit_acq_bitmask=0,
+            high_bits_15_31_policy="none",
+            notes="SYNTHETIC provisional_pre_flux rule",
+        )
+    )
+    exact_stat = {
+        "n_sources": 2000,
+        "exact_match_fraction": 1.0,
+        "median_signed_diff": 0.0,
+        "min_signed_diff": 0.0,
+        "max_signed_diff": 0.0,
+        "median_abs_diff": 0.0,
+        "max_abs_diff": 0.0,
+    }
+    return {
+        "manifest_version": "c1-partition-policy-a-v1",
+        "manifest_sha256": EXPECTED_MANIFEST_SHA256,
+        "partition_manifest_sha256": EXPECTED_MANIFEST_SHA256,
+        "partition": "S_cal",
+        "is_synthetic": bool(is_synthetic),
+        "package_version": "0.2.0",
+        "git_commit": "3e2c590synthetic000000000000000000000000",
+        "git_dirty": False,
+        "b1a_source_mode": "rerun",
+        "b1a_artifact_sha256": None,
+        "b1a_passed": True,
+        "b1a_metrics": {
+            "parallel_transport_improvement_abs_dec_gt_60": {
+                "median_ratio": 450.0,
+                "p99_ratio": 320.0,
+            }
+        },
+        "b1b_audit_complete": True,
+        "b1b_metrics": {
+            "n_scal_sources_audited": 2000,
+            "n_transits_audited": n_tot,
+            "n_hard_invalid_transits": 0,
+            "n_constant_transits": n_const,
+            "n_variable_transits": n_var,
+            "n_eclipsing_transits": 0,
+            "voparquet_xml_descriptions": {},
+            "high_bits_15_31_diagnostics": inspect_high_bits_15_31(proc_flags, "int32"),
+            "accounting_reconciliation": {
+                "sum_g_n_obs_vs_phot_g_n_cal": dict(exact_stat),
+                "sum_g_n_obs_vs_phot_g_n_obs": dict(exact_stat),
+                "n_valid_transits_vs_phot_g_n_obs": dict(exact_stat),
+                "phot_g_n_obs_vs_cal_plus_uncal": dict(exact_stat),
+                "phot_g_n_obs_vs_cal_uncal_outlier": dict(exact_stat),
+            },
+            "transit_proc_flags_bit_audit": proc_audit,
+            "transit_acq_flags_bit_audit": acq_audit,
+            "phot_ccd_proc_flags_bit_audit": ccd_audit,
+        },
+        "proposed_rule": PhotometryRejectionRule(
+            rule_status="pending_human_review",
+            reject_transit_proc_bitmask=0,
+            reject_transit_acq_bitmask=0,
+            notes="SYNTHETIC proposed rule",
+        ).to_dict(),
+        "frozen_rule": active_rule.to_dict(),
+        "b1_frozen_rule_sha256": active_rule.compute_sha256(),
+        "accounting_exception_justification": None,
+        "gate_b1_passed": True,
+    }
+
+
+def test_synthetic_signed_accounting_reconciliation_and_b1_gate_thresholds(
+    tmp_path: Path,
+) -> None:
+    """Verifica `sum(g_n_obs) - phot_g_n_cal` con signo exacto y umbrales contables de B1."""
+    from tess_gaia_attribution.diagnostics.s0_runner import (
+        B1bStreamingAccumulator,
+        _compute_accounting_direct,
+    )
+
+    # 5 fuentes SINTETICAS con diferencias con signo [-3, 0, 0, +2, +5] en sum(g_n_obs) - phot_g_n_cal
+    asp_synth = {
+        1: (18, 21, 0, 0, 0, False),  # sum=18, cal=21 -> diff = -3
+        2: (18, 18, 0, 0, 0, False),  # sum=18, cal=18 -> diff = 0
+        3: (18, 18, 0, 0, 0, False),  # sum=18, cal=18 -> diff = 0
+        4: (20, 18, 2, 0, 0, False),  # sum=20, cal=18 -> diff = +2
+        5: (23, 18, 3, 2, 0, False),  # sum=23, cal=18 -> diff = +5
+    }
+    asf_synth = {sid: ("NON_VARIABLE", "") for sid in asp_synth}
+    ep_chunk = {
+        "source_id": np.array([1, 1, 2, 2, 3, 3, 4, 4, 5, 5], dtype=np.int64),
+        "g_obs_time": np.linspace(1800.0, 1809.0, 10, dtype=np.float64),
+        "g_flux_error": np.full(10, 10.0, dtype=np.float64),
+        "g_n_obs": np.array([9, 9, 9, 9, 9, 9, 10, 10, 11, 12], dtype=np.int64),
+        "transit_acq_flags": np.zeros(10, dtype=np.int64),
+        "transit_proc_flags": np.full(10, 564, dtype=np.int32),
+    }
+
+    acc = B1bStreamingAccumulator()
+    acc.ingest_shard_epochs_and_finalize_sources([ep_chunk], asp_synth, asf_synth)
+    stream_summary = acc.accounting_summary()
+    direct_summary = _compute_accounting_direct(
+        ep_chunk["source_id"],
+        ep_chunk["g_n_obs"],
+        np.zeros(10, dtype=bool),
+        asp_synth,
+        list(asp_synth.keys()),
+    )
+    assert stream_summary == direct_summary
+
+    cal_stats = stream_summary["sum_g_n_obs_vs_phot_g_n_cal"]
+    assert cal_stats["n_sources"] == 5
+    assert cal_stats["exact_match_fraction"] == pytest.approx(0.40)
+    assert cal_stats["min_signed_diff"] == -3.0
+    assert cal_stats["max_signed_diff"] == 5.0
+    assert cal_stats["median_signed_diff"] == 0.0
+    assert cal_stats["median_abs_diff"] == 2.0
+    assert cal_stats["max_abs_diff"] == 5.0
+
+    # Compuerta rechaza exact_match_fraction == 0.998 (< 0.999)
+    p_998 = _build_synthetic_valid_b1_payload()
+    p_998["b1b_metrics"]["accounting_reconciliation"]["sum_g_n_obs_vs_phot_g_n_cal"][
+        "exact_match_fraction"
+    ] = 0.998
+    p_998["accounting_exception_justification"] = "SYNTHETIC attempt to justify 0.998"
+    f_998 = tmp_path / "b1_998.json"
+    f_998.write_text(json.dumps(p_998), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="0.999"):
+        _verify_b1_gate_for_s0(f_998)
+
+    # Compuerta rechaza median_signed_diff != 0.0
+    p_med = _build_synthetic_valid_b1_payload()
+    p_med["b1b_metrics"]["accounting_reconciliation"]["sum_g_n_obs_vs_phot_g_n_cal"][
+        "median_signed_diff"
+    ] = 1.0
+    f_med = tmp_path / "b1_med_nonzero.json"
+    f_med.write_text(json.dumps(p_med), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="median_signed_diff"):
+        _verify_b1_gate_for_s0(f_med)
+
+    # Compuerta rechaza exact_match_fraction == 0.9995 sin accounting_exception_justification
+    p_9995 = _build_synthetic_valid_b1_payload()
+    p_9995["b1b_metrics"]["accounting_reconciliation"]["sum_g_n_obs_vs_phot_g_n_cal"][
+        "exact_match_fraction"
+    ] = 0.9995
+    p_9995["accounting_exception_justification"] = None
+    f_9995 = tmp_path / "b1_9995_no_just.json"
+    f_9995.write_text(json.dumps(p_9995), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="accounting_exception_justification"):
+        _verify_b1_gate_for_s0(f_9995)
+
+    # Y freeze_b1_rejection_rule + _verify_b1_gate_for_s0 aceptan 0.9995 con justificacion explicita
+    rule_prov = PhotometryRejectionRule.from_dict(p_9995["frozen_rule"])
+    with pytest.raises(RuntimeError, match="accounting_exception_justification"):
+        freeze_b1_rejection_rule(f_9995, rule_prov, accounting_exception_justification="   ")
+
+    frozen_ok = freeze_b1_rejection_rule(
+        f_9995,
+        rule_prov,
+        accounting_exception_justification="SYNTHETIC: 1/2000 fuente con CCD de borde no calibrado.",
+    )
+    assert frozen_ok["gate_b1_passed"] is True
+    _, verified_rule = _verify_b1_gate_for_s0(f_9995)
+    assert verified_rule == rule_prov
+
+
+def test_synthetic_high_bits_15_31_diagnostics_and_rejection_policies() -> None:
+    """Verifica diagnostico de bits 15-31 y politicas `unsigned_32bit_mask` vs `hard_invalid`."""
+    from tess_gaia_attribution.diagnostics.s0_runner import B1bStreamingAccumulator
+
+    # Retrocompatibilidad de from_dict() sin high_bits_15_31_policy y SHA-256 determinista
+    legacy_dict = {
+        "rule_status": "provisional_pre_flux",
+        "reject_transit_proc_bitmask": 0,
+        "reject_transit_acq_bitmask": 0,
+        "notes": "SYNTHETIC legacy dict",
+    }
+    r_legacy = PhotometryRejectionRule.from_dict(legacy_dict)
+    assert r_legacy.high_bits_15_31_policy == "none"
+    assert len(r_legacy.compute_sha256()) == 64
+    assert r_legacy.canonical_json() == PhotometryRejectionRule.from_dict(r_legacy.to_dict()).canonical_json()
+    assert r_legacy.compute_sha256() == PhotometryRejectionRule.from_dict(r_legacy.to_dict()).compute_sha256()
+
+    # Caso A: Extension de signo desde int32 negativo -> unsigned_32bit_mask (& 0xFFFFFFFF)
+    neg_bit31_i32 = np.uint32((1 << 31) | 564).view(np.int32)
+    neg_sign16_i32 = np.int32(-32768 + 564)  # 0xFFFF8234 en 32 bits ((v >> 15) == -1)
+    synth_tbl_i32 = SyntheticVOParquetTable(
+        {
+            "source_id": np.array([10, 10, 10], dtype=np.int64),
+            "transit_proc_flags": np.array([564, int(neg_bit31_i32), int(neg_sign16_i32)], dtype=np.int32),
+        }
+    )
+    raw_dt_i32 = get_column_raw_dtype_str(synth_tbl_i32, "transit_proc_flags")
+    assert raw_dt_i32 == "int32"
+
+    diag_sign = inspect_high_bits_15_31(
+        synth_tbl_i32["transit_proc_flags"].to_numpy(),
+        raw_dt_i32,
+    )
+    assert diag_sign["raw_dtype"] == "int32"
+    assert diag_sign["n_total"] == 3
+    assert diag_sign["n_negative"] == 2
+    assert diag_sign["n_any_bit_15_31"] == 2
+    assert diag_sign["n_all_bits_15_31_set"] == 1
+    assert diag_sign["xml_documents_high_bits"] is False
+    assert diag_sign["detected_pattern"] == "sign_extension_int32_to_int64"
+    assert diag_sign["recommended_policy"] == "unsigned_32bit_mask"
+    assert diag_sign["sample_unique_raw_values"] == sorted(
+        [564, int(neg_bit31_i32), int(neg_sign16_i32)]
+    )
+
+    # Verificar streaming en B1bStreamingAccumulator con & 0xFFFFFFFF antes de proc_acc
+    acc_sign = B1bStreamingAccumulator()
+    acc_sign.ingest_shard_epochs_and_finalize_sources(
+        [
+            (
+                {
+                    "source_id": np.array([10, 10, 10], dtype=np.int64),
+                    "g_obs_time": np.array([1800.0, 1801.0, 1802.0], dtype=np.float64),
+                    "g_flux_error": np.array([10.0, 10.0, 10.0], dtype=np.float64),
+                    "g_n_obs": np.array([9, 9, 9], dtype=np.int64),
+                    "transit_acq_flags": np.zeros(3, dtype=np.int64),
+                    "transit_proc_flags": np.array(
+                        [564, int(neg_bit31_i32), int(neg_sign16_i32)], dtype=np.int64
+                    ),
+                },
+                "int32",
+            )
+        ],
+        {10: (27, 27, 0, 0, 0, False)},
+        {10: ("NON_VARIABLE", "")},
+    )
+    assert acc_sign.high_bits_acc.finalize() == diag_sign
+
+    rule_u32 = PhotometryRejectionRule(
+        rule_status="provisional_pre_flux",
+        reject_transit_proc_bitmask=(1 << 14),
+        reject_transit_acq_bitmask=0,
+        high_bits_15_31_policy="unsigned_32bit_mask",
+        notes="SYNTHETIC unsigned_32bit_mask test",
+    )
+    # Inyectar un int64 con bit 34 activo (1 << 34) y un int32 negativo extendido:
+    # tras & 0xFFFFFFFF, ninguno activa bit 14, por lo que ambos quedan False (no rechazados).
+    rej_u32 = map_dr4_rejected_by_photometry(
+        g_n_obs=np.array([9, 9, 9, 9], dtype=np.int64),
+        g_obs_time=np.array([1800.0, 1801.0, 1802.0, 1803.0], dtype=np.float64),
+        g_flux_error=np.array([10.0, 10.0, 10.0, 10.0], dtype=np.float64),
+        transit_acq_flags=np.array([0, 1 << 35, 0, 0], dtype=np.int64),
+        transit_proc_flags=np.array(
+            [564, int(neg_bit31_i32), np.int64(1) << 34, 1 << 14],
+            dtype=np.int64,
+        ),
+        rule=rule_u32,
+    )
+    assert rej_u32.tolist() == [False, False, False, True]
+
+    # Caso B: Centinela / bits altos no documentados -> hard_invalid
+    sentinel_flags_pos = np.array([564, 8240, 1 << 20], dtype=np.int32)
+    diag_sent_pos = inspect_high_bits_15_31(sentinel_flags_pos, "int32")
+    assert diag_sent_pos["detected_pattern"] == "sentinel_or_undocumented"
+    assert diag_sent_pos["recommended_policy"] == "hard_invalid"
+
+    sentinel_flags_i64 = np.array([564, 8240, -999_999], dtype=np.int64)
+    acc_sent_stream = HighBits15To31Accumulator()
+    acc_sent_stream.update(sentinel_flags_i64[:2], "int64")
+    acc_sent_stream.update(sentinel_flags_i64[2:], "int64")
+    diag_sent_i64 = acc_sent_stream.finalize()
+    assert diag_sent_i64 == inspect_high_bits_15_31(sentinel_flags_i64, "int64")
+    assert diag_sent_i64["detected_pattern"] == "sentinel_or_undocumented"
+    assert diag_sent_i64["recommended_policy"] == "hard_invalid"
+
+    rule_hard = PhotometryRejectionRule(
+        rule_status="provisional_pre_flux",
+        reject_transit_proc_bitmask=0,
+        reject_transit_acq_bitmask=0,
+        high_bits_15_31_policy="hard_invalid",
+        notes="SYNTHETIC hard_invalid policy test",
+    )
+    rej_hard = map_dr4_rejected_by_photometry(
+        g_n_obs=np.array([9, 9, 9, 9], dtype=np.int64),
+        g_obs_time=np.array([1800.0, 1801.0, 1802.0, 1803.0], dtype=np.float64),
+        g_flux_error=np.array([10.0, 10.0, 10.0, 10.0], dtype=np.float64),
+        transit_acq_flags=np.zeros(4, dtype=np.int64),
+        transit_proc_flags=np.array([564, 8240, 1 << 20, -999_999], dtype=np.int64),
+        rule=rule_hard,
+    )
+    assert rej_hard.tolist() == [False, False, True, True]
+
+
+def test_synthetic_quantitative_bit_rule_with_katz_rr_ci95() -> None:
+    """Verifica Katz IC 95% (incluyendo Haldane-Anscombe) y propuesta cuantitativa de bits."""
+    from tess_gaia_attribution.diagnostics.s0_runner import _audit_bitmask_column
+
+    # Denominador faltante -> None
+    assert _compute_rate_ratio_ci95(0, 0, 5, 100) == (None, None, None)
+    assert _compute_rate_ratio_ci95(3, 50, 0, 0) == (None, None, None)
+    # 0 eventos en ambos grupos -> indeterminado (None)
+    assert _compute_rate_ratio_ci95(0, 200, 0, 1000) == (None, None, None)
+
+    # Haldane-Anscombe +0.5 cuando k_const == 0 y k_var > 0
+    rr_ha, lo_ha, hi_ha = _compute_rate_ratio_ci95(20, 100, 0, 500)
+    assert rr_ha is not None and lo_ha is not None and hi_ha is not None
+    expected_rr_ha = (20.5 / 101.0) / (0.5 / 501.0)
+    assert rr_ha == pytest.approx(expected_rr_ha, rel=1e-12)
+    assert lo_ha > 1.2
+    assert lo_ha < rr_ha < hi_ha
+
+    # Construir muestra SINTETICA con N_const = 1000, N_var = 200:
+    # - Bit 4 (ACEPTADO en reject_transit_proc_bitmask):
+    #     k_const=60 (6%), k_var=12 (6%) -> RR=1.0 <= 1.5, IC_sup ~ 1.82 <= 2.0,
+    #     y 50/72 (~69.4% > 10%) transitos con invalidez dura.
+    # - Bit 7 (PROTEGIDO en excluded_variability_like_proc_bits):
+    #     k_const=40 (4%), k_var=48 (24%) -> RR=6.0 > 1.5, IC_inf ~ 4.06 > 1.2.
+    # - Bit 11 (RECHAZADO por IC_sup > 2.0):
+    #     k_const=10 (1%), k_var=2 (1%) -> RR=1.0 <= 1.5, pero IC_sup ~ 4.53 > 2.0
+    #     aunque 10/12 (~83.3% > 10%) sean invalidos duros.
+    # - Bit 9 (PROTEGIDO por XML explicito de variabilidad aunque RR=1.0).
+    n_const = 1000
+    n_var = 200
+    n_tot = n_const + n_var
+    is_const = np.zeros(n_tot, dtype=bool)
+    is_const[:n_const] = True
+    is_var = ~is_const
+    is_ecl = np.zeros(n_tot, dtype=bool)
+
+    proc_flags = np.zeros(n_tot, dtype=np.int64)
+    acq_flags = np.zeros(n_tot, dtype=np.int64)
+    hard_inv = np.zeros(n_tot, dtype=bool)
+
+    # Bit 4: 60 en const, 12 en var; 50 de ellos invalidos duros
+    proc_flags[:60] |= 1 << 4
+    proc_flags[n_const : n_const + 12] |= 1 << 4
+    hard_inv[:42] = True
+    hard_inv[n_const : n_const + 8] = True
+
+    # Bit 7: 40 en const (indices 100..140), 48 en var (indices 1020..1068)
+    proc_flags[100:140] |= 1 << 7
+    proc_flags[n_const + 20 : n_const + 68] |= 1 << 7
+
+    # Bit 11: 10 en const (indices 200..210), 2 en var (indices 1100..1102), 10 invalidos duros
+    proc_flags[200:210] |= 1 << 11
+    proc_flags[n_const + 100 : n_const + 102] |= 1 << 11
+    hard_inv[200:209] = True
+    hard_inv[n_const + 100] = True
+
+    # Bit 9: 50 en const, 10 en var (RR = 1.0), descrito como variabilidad en XML
+    proc_flags[300:350] |= 1 << 9
+    proc_flags[n_const + 120 : n_const + 130] |= 1 << 9
+
+    proc_audit = _audit_bitmask_column(proc_flags, hard_inv, is_const, is_var, is_ecl)
+    acq_audit = _audit_bitmask_column(acq_flags, hard_inv, is_const, is_var, is_ecl)
+
+    row4 = proc_audit[4]
+    assert row4["frac_hard_invalid_when_active"] > 0.10
+    assert row4["enrichment_var_over_const"] == pytest.approx(1.0)
+    assert row4["rr_var_over_const_ci95_high"] <= 2.0
+
+    row7 = proc_audit[7]
+    assert row7["enrichment_var_over_const"] == pytest.approx(6.0)
+    assert row7["rr_var_over_const_ci95_low"] > 1.2
+
+    row11 = proc_audit[11]
+    assert row11["frac_hard_invalid_when_active"] > 0.10
+    assert row11["enrichment_var_over_const"] == pytest.approx(1.0)
+    assert row11["rr_var_over_const_ci95_high"] > 2.0
+
+    synth_xml = {
+        "transit_proc_flags": {
+            "description": "SYNTHETIC bit 9: photometric variability indicator; bit 4: saturated window",
+            "options": [],
+        }
+    }
+    high_diag = inspect_high_bits_15_31(sentinel_flags := np.array([564, 1 << 19], dtype=np.int32), "int32")
+    _ = sentinel_flags
+
+    proposed = propose_b1_rejection_rule_from_audit(
+        proc_audit=proc_audit,
+        acq_audit=acq_audit,
+        xml_descriptions=synth_xml,
+        high_bits_diagnostics=high_diag,
+    )
+    assert proposed.rule_status == "pending_human_review"
+    assert proposed.high_bits_15_31_policy == "hard_invalid"
+    assert proposed.reject_transit_proc_bitmask == (1 << 4)
+    assert proposed.reject_transit_acq_bitmask == 0
+    assert proposed.excluded_variability_like_proc_bits == (7, 9)
+    assert (proposed.reject_transit_proc_bitmask & (1 << 11)) == 0
+
+
+def test_synthetic_verify_b1_gate_for_s0_hardened_checks(tmp_path: Path) -> None:
+    """Verifica todos los rechazos duros de `_verify_b1_gate_for_s0` y aceptacion de `provisional_pre_flux`."""
+    from tess_gaia_attribution.diagnostics.s0_runner import (
+        _audit_bitmask_column,
+        _compute_parallel_transport_improvement,
+    )
+
+    tp_ratio_pos = _compute_parallel_transport_improvement(
+        {"median_abs_deg": 1.20, "p99_abs_deg": 2.40},
+        {"median_abs_deg": 0.003, "p99_abs_deg": 0.012},
+    )
+    assert tp_ratio_pos["median_ratio"] == pytest.approx(400.0)
+    assert tp_ratio_pos["p99_ratio"] == pytest.approx(200.0)
+    tp_ratio_zero = _compute_parallel_transport_improvement(
+        {"median_abs_deg": 1.20, "p99_abs_deg": 2.40},
+        {"median_abs_deg": 0.0, "p99_abs_deg": 0.0},
+    )
+    assert tp_ratio_zero == {"median_ratio": None, "p99_ratio": None}
+
+    def _write_json(name: str, obj: dict[str, Any]) -> Path:
+        p = tmp_path / name
+        p.write_text(json.dumps(obj), encoding="utf-8")
+        return p
+
+    # 1. Acepta rule_status == "provisional_pre_flux" integro
+    base_ok = _build_synthetic_valid_b1_payload()
+    f_ok = _write_json("b1_prov_ok.json", base_ok)
+    loaded_payload, loaded_rule = _verify_b1_gate_for_s0(f_ok)
+    assert loaded_rule.rule_status == "provisional_pre_flux"
+    assert loaded_payload["b1_frozen_rule_sha256"] == loaded_rule.compute_sha256()
+
+    # 2. Rechaza proposed_rule sin frozen_rule (sin fallback aunque proposed_rule dijera frozen)
+    p_no_frozen = _build_synthetic_valid_b1_payload()
+    p_no_frozen["frozen_rule"] = None
+    p_no_frozen["proposed_rule"]["rule_status"] = "frozen"
+    with pytest.raises(RuntimeError, match="frozen_rule"):
+        _verify_b1_gate_for_s0(_write_json("b1_no_frozen.json", p_no_frozen))
+
+    # 3. Rechaza rule_status == "pending_human_review" (en _verify y en freeze_b1_rejection_rule)
+    pending_rule = PhotometryRejectionRule(
+        rule_status="pending_human_review",
+        reject_transit_proc_bitmask=0,
+        reject_transit_acq_bitmask=0,
+        notes="SYNTHETIC pending rule",
+    )
+    with pytest.raises(ValueError, match="provisional_pre_flux|frozen"):
+        freeze_b1_rejection_rule(f_ok, pending_rule)
+
+    p_pending = _build_synthetic_valid_b1_payload(rule=pending_rule)
+    with pytest.raises(RuntimeError, match="pending_human_review"):
+        _verify_b1_gate_for_s0(_write_json("b1_pending.json", p_pending))
+
+    # 4. Rechaza b1b_audit_complete == False
+    p_b1b_inc = _build_synthetic_valid_b1_payload()
+    p_b1b_inc["b1b_audit_complete"] = False
+    with pytest.raises(RuntimeError, match="b1b_audit_complete"):
+        _verify_b1_gate_for_s0(_write_json("b1_inc.json", p_b1b_inc))
+
+    # 5. Rechaza b1_frozen_rule_sha256 alterado
+    p_bad_sha = _build_synthetic_valid_b1_payload()
+    p_bad_sha["b1_frozen_rule_sha256"] = "0" * 64
+    with pytest.raises(RuntimeError, match="b1_frozen_rule_sha256"):
+        _verify_b1_gate_for_s0(_write_json("b1_bad_sha.json", p_bad_sha))
+
+    # 6. Rechaza regla incongruente con b1b_metrics:
+    # 6a) activar en reject_transit_proc_bitmask un bit con frac_hard_invalid <= 0.10
+    bad_mask_rule = PhotometryRejectionRule(
+        rule_status="provisional_pre_flux",
+        reject_transit_proc_bitmask=(1 << 2),
+        reject_transit_acq_bitmask=0,
+        notes="SYNTHETIC incongruent bitmask",
+    )
+    p_incong_mask = _build_synthetic_valid_b1_payload(rule=bad_mask_rule)
+    with pytest.raises(RuntimeError, match="frac_hard_invalid_when_active"):
+        _verify_b1_gate_for_s0(_write_json("b1_incong_mask.json", p_incong_mask))
+
+    # 6b) omitir en excluded_variability_like_proc_bits un bit con RR > 1.5 y ci95_low > 1.2
+    n_c, n_v = 1000, 200
+    f_var_enriched = np.zeros(n_c + n_v, dtype=np.int64)
+    f_var_enriched[:40] |= 1 << 7
+    f_var_enriched[n_c : n_c + 50] |= 1 << 7
+    is_c = np.zeros(n_c + n_v, dtype=bool)
+    is_c[:n_c] = True
+    p_missing_excl = _build_synthetic_valid_b1_payload()
+    p_missing_excl["b1b_metrics"]["transit_proc_flags_bit_audit"] = _audit_bitmask_column(
+        f_var_enriched,
+        np.zeros(n_c + n_v, dtype=bool),
+        is_c,
+        ~is_c,
+        np.zeros(n_c + n_v, dtype=bool),
+    )
+    with pytest.raises(RuntimeError, match="excluded_variability_like"):
+        _verify_b1_gate_for_s0(_write_json("b1_missing_excl.json", p_missing_excl))
+
+    # Al incluir el bit 7 en excluded_variability_like_proc_bits vuelve a ser congruente
+    congruent_excl_rule = PhotometryRejectionRule(
+        rule_status="provisional_pre_flux",
+        reject_transit_proc_bitmask=0,
+        reject_transit_acq_bitmask=0,
+        excluded_variability_like_proc_bits=(7,),
+        notes="SYNTHETIC congruent rule protecting bit 7",
+    )
+    f_congruent = _write_json("b1_congruent_excl.json", p_missing_excl)
+    freeze_b1_rejection_rule(f_congruent, congruent_excl_rule)
+    _, ok_excl_rule = _verify_b1_gate_for_s0(f_congruent)
+    assert ok_excl_rule == congruent_excl_rule
+
+    # 7. En corrida marcada como no sintetica (is_synthetic=False), rechaza git_dirty == True
+    #    y b1a_source_mode == "linked_artifact" sin SHA-256 de 64 hex, y acepta metadatos integros.
+    p_real_dirty = _build_synthetic_valid_b1_payload(is_synthetic=False)
+    p_real_dirty["git_dirty"] = True
+    with pytest.raises(RuntimeError, match="git_dirty"):
+        _verify_b1_gate_for_s0(_write_json("b1_real_dirty.json", p_real_dirty))
+
+    p_real_bad_link = _build_synthetic_valid_b1_payload(is_synthetic=False)
+    p_real_bad_link["b1a_source_mode"] = "linked_artifact"
+    p_real_bad_link["b1a_artifact_sha256"] = "not-a-64-hex"
+    with pytest.raises(RuntimeError, match="b1a_artifact_sha256"):
+        _verify_b1_gate_for_s0(_write_json("b1_real_bad_link.json", p_real_bad_link))
+
+    p_real_good_link = _build_synthetic_valid_b1_payload(is_synthetic=False)
+    p_real_good_link["b1a_source_mode"] = "linked_artifact"
+    p_real_good_link["b1a_artifact_sha256"] = "a" * 64
+    _, ok_real_rule = _verify_b1_gate_for_s0(
+        _write_json("b1_real_good_link.json", p_real_good_link)
+    )
+    assert ok_real_rule.rule_status == "provisional_pre_flux"
+
+
+# ---------------------------------------------------------------------------
+# 11. Paso 2A.2: prefetch coalescing, conteos exactos, XML anidado, CCD subsample y B1a linked
+# ---------------------------------------------------------------------------
+
+
+def test_synthetic_http_range_prefetch_coalesces_nearby_ranges() -> None:
+    """HTTPRangeFile.prefetch_byte_ranges fusiona rangos cercanos y sirve bytes exactos sin re-pedir."""
+    rng = np.random.default_rng(20261230)
+    blob = bytes(rng.integers(0, 256, size=200_000, dtype=np.uint8).tolist())
+    url = "https://cdn.gea.esac.esa.int/Gaia/gdr4/GaiaSource/data/region=001/synth_prefetch.parquet"
+    sess = _SyntheticRangeAndS3Session(blob_by_url={url: blob})
+
+    rf = HTTPRangeFile(url, session=sess, tail_buffer_bytes=0)
+    try:
+        assert rf.num_range_requests == 0
+        # Dos rangos cercanos (hueco = 300 bytes <= 1024) + un rango lejano
+        rf.prefetch_byte_ranges(
+            [(100, 199), (500, 599), (150_000, 150_099)],
+            max_gap_bytes=1024,
+        )
+        assert rf.num_range_requests == 2
+        assert rf.bytes_downloaded == (599 - 100 + 1) + (150_099 - 150_000 + 1)
+
+        reqs_before = rf.num_range_requests
+        for start, end_incl in ((100, 199), (500, 599), (150_000, 150_099)):
+            rf.seek(start)
+            got = rf.read(end_incl - start + 1)
+            assert got == blob[start : end_incl + 1]
+        assert rf.num_range_requests == reqs_before
+    finally:
+        rf.close()
+
+
+def _build_synthetic_b1b_only_tables(
+    *,
+    ccd_flags_valid: int = 0,
+) -> dict[str, SyntheticVOParquetTable]:
+    """Construye tablas SINTETICAS minimas de S_cal para probar B1(b) sin GoldenSample."""
+    ra_base, dec_base = _synthetic_ecliptic_to_icrs_deg(60.0, 20.0)
+    # 6 fuentes: 2 cercanas (<1.5", dense), 4 aisladas; mezcla de G <= 13 y G > 13
+    sids = np.array([910_001, 910_002, 910_003, 910_004, 910_005, 910_006], dtype=np.int64)
+    ras = np.array(
+        [
+            ra_base,
+            ra_base + (1.0 / 3600.0) / np.cos(np.deg2rad(dec_base)),
+            ra_base + 0.02,
+            ra_base + 0.04,
+            ra_base + 0.06,
+            ra_base + 0.08,
+        ],
+        dtype=np.float64,
+    )
+    decs = np.full(6, dec_base, dtype=np.float64)
+    gmags = np.array([11.5, 12.2, 14.5, 15.0, 12.8, 16.0], dtype=np.float64)
+
+    # 3 transitos por fuente = 18 transitos
+    e_sids = np.repeat(sids, 3)
+    e_tids = np.tile(np.array([1, 2, 3], dtype=np.int64), 6)
+    e_t = np.linspace(3100.0, 3117.0, 18, dtype=np.float64)
+    e_err = np.full(18, 10.0, dtype=np.float64)
+    e_nobs = np.full(18, 9, dtype=np.int32)
+    e_acq = np.zeros(18, dtype=np.int32)
+    e_proc = np.zeros(18, dtype=np.int32)
+    e_ccd = np.full(18, int(ccd_flags_valid), dtype=np.int32)
+
+    ep_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <VOTABLE version="1.4"><RESOURCE><TABLE name="EpochPhotometry">
+      <FIELD name="transit_proc_flags" datatype="int"><DESCRIPTION>SYNTHETIC EP proc flags</DESCRIPTION></FIELD>
+      <FIELD name="transit_acq_flags" datatype="int"><DESCRIPTION>SYNTHETIC EP acq flags</DESCRIPTION></FIELD>
+      <FIELD name="phot_ccd_proc_flags" datatype="int"><DESCRIPTION>SYNTHETIC EP ccd flags</DESCRIPTION></FIELD>
+    </TABLE></RESOURCE></VOTABLE>"""
+    asp_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <VOTABLE version="1.4"><RESOURCE><TABLE name="AllSourcePhotometry">
+      <FIELD name="phot_g_n_obs" datatype="int"><DESCRIPTION>SYNTHETIC ASP g_n_obs</DESCRIPTION></FIELD>
+      <FIELD name="phot_g_n_cal" datatype="int"><DESCRIPTION>SYNTHETIC ASP g_n_cal</DESCRIPTION></FIELD>
+    </TABLE></RESOURCE></VOTABLE>"""
+    asf_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <VOTABLE version="1.4"><RESOURCE><TABLE name="AllSourceFlags">
+      <FIELD name="phot_variable_flag" datatype="char"><DESCRIPTION>SYNTHETIC ASF var flag</DESCRIPTION></FIELD>
+      <FIELD name="phot_variable_best_class" datatype="char"><DESCRIPTION>SYNTHETIC ASF best class</DESCRIPTION></FIELD>
+    </TABLE></RESOURCE></VOTABLE>"""
+
+    suffix = "region=001/sector_001.parquet"
+    return {
+        f"{GAIA_SOURCE_PREFIX}{suffix}": SyntheticVOParquetTable(
+            {
+                "source_id": sids,
+                "ra": ras,
+                "dec": decs,
+                "phot_g_mean_mag": gmags,
+                "phot_g_mean_flux": np.full(6, 1.0e5),
+                "phot_g_n_obs": np.full(6, 27, dtype=np.int32),
+                "unreliable_g_photometry": np.zeros(6, dtype=bool),
+            }
+        ),
+        f"{EPOCH_PHOTOMETRY_PREFIX}{suffix}": SyntheticVOParquetTable(
+            {
+                "source_id": e_sids,
+                "transit_id": e_tids,
+                "g_obs_time": e_t,
+                "g_flux_error": e_err,
+                "g_n_obs": e_nobs,
+                "transit_acq_flags": e_acq,
+                "transit_proc_flags": e_proc,
+                "phot_ccd_proc_flags": e_ccd,
+            },
+            xml_metadata=ep_xml,
+        ),
+        f"{ALL_SOURCE_PHOTOMETRY_PREFIX}{suffix}": SyntheticVOParquetTable(
+            {
+                "source_id": sids,
+                "phot_g_n_obs": np.full(6, 27, dtype=np.int32),
+                "phot_g_n_cal": np.full(6, 27, dtype=np.int32),
+                "phot_g_n_uncal": np.zeros(6, dtype=np.int32),
+                "phot_g_n_outlier": np.zeros(6, dtype=np.int32),
+                "phot_g_proc_flags": np.zeros(6, dtype=np.int64),
+                "unreliable_g": np.zeros(6, dtype=bool),
+            },
+            xml_metadata=asp_xml,
+        ),
+        f"{ALL_SOURCE_FLAGS_PREFIX}{suffix}": SyntheticVOParquetTable(
+            {
+                "source_id": sids,
+                "phot_variable_flag": [
+                    "CONSTANT",
+                    "CONSTANT",
+                    "VARIABLE",
+                    "VARIABLE",
+                    "NOT_AVAILABLE",
+                    "CONSTANT",
+                ],
+                "phot_variable_best_class": ["", "", "ECL", "RR", "", ""],
+            },
+            xml_metadata=asf_xml,
+        ),
+    }
+
+
+def _write_synthetic_linked_b1a(
+    tmp_path: Path,
+    manifest: PartitionManifest,
+    *,
+    b1a_passed: bool = True,
+    manifest_sha256: str | None = None,
+) -> Path:
+    linked_path = tmp_path / "linked_b1a_synth.json"
+    payload = {
+        "manifest_sha256": manifest.compute_sha256() if manifest_sha256 is None else manifest_sha256,
+        "b1a_passed": b1a_passed,
+        "b1a_metrics": {
+            "n_golden_scal_sources_found": 500,
+            "n_joined_sources": 500,
+            "n_joined_transits": 10000,
+            "match_rate": 1.0,
+        },
+    }
+    linked_path.parent.mkdir(parents=True, exist_ok=True)
+    linked_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return linked_path
+
+
+def test_synthetic_b1b_variable_counts_and_nested_xml_three_products(tmp_path: Path) -> None:
+    """Verifica conteos exactos por valor de variabilidad y XML anidado de los 3 productos."""
+    manifest = _build_canonical_policy_a_manifest()
+    linked_b1a = _write_synthetic_linked_b1a(tmp_path, manifest)
+    client = GaiaDR4VOParquetClient(synthetic_tables=_build_synthetic_b1b_only_tables())
+
+    report = run_scal_b1_validation(
+        manifest_path=manifest,
+        output_json_path=tmp_path / "b1_counts_xml.json",
+        client=client,
+        min_b1a_sources=2,
+        min_b1b_sources=6,
+        min_ccd_subsample_sources=4,
+        use_tess_point=False,
+        b1a_linked_artifact_path=linked_b1a,
+        is_synthetic=True,
+        verbose=False,
+    )
+
+    b1b = report["b1b_metrics"]
+    assert b1b["source_counts_by_phot_variable_flag"] == {
+        "CONSTANT": 3,
+        "NOT_AVAILABLE": 1,
+        "VARIABLE": 2,
+    }
+    assert b1b["source_counts_by_phot_variable_best_class"] == {
+        "": 4,
+        "ECL": 1,
+        "RR": 1,
+    }
+    assert b1b["transit_counts_by_phot_variable_flag"] == {
+        "CONSTANT": 9,
+        "NOT_AVAILABLE": 3,
+        "VARIABLE": 6,
+    }
+    assert b1b["transit_counts_by_phot_variable_best_class"] == {
+        "": 12,
+        "ECL": 3,
+        "RR": 3,
+    }
+
+    xml_desc = b1b["voparquet_xml_descriptions"]
+    assert set(xml_desc.keys()) == {"EpochPhotometry", "AllSourcePhotometry", "AllSourceFlags"}
+    assert "transit_proc_flags" in xml_desc["EpochPhotometry"]
+    assert "phot_g_n_cal" in xml_desc["AllSourcePhotometry"]
+    assert "phot_variable_flag" in xml_desc["AllSourceFlags"]
+
+
+def test_synthetic_b1b_ccd_subsample_separation_and_alert_gt_1pct(tmp_path: Path) -> None:
+    """Verifica que el pase principal NO pide phot_ccd_proc_flags y el submuestreo dispara alerta >1%."""
+    manifest = _build_canonical_policy_a_manifest()
+    linked_b1a = _write_synthetic_linked_b1a(tmp_path, manifest)
+
+    # Caso 1: sin corrupcion no cubierta (phot_ccd_proc_flags == 0)
+    client_clean = GaiaDR4VOParquetClient(
+        synthetic_tables=_build_synthetic_b1b_only_tables(ccd_flags_valid=0)
+    )
+    ep_calls: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    orig_iter = client_clean.iter_row_groups
+
+    def _spy_iter_row_groups(
+        key: str,
+        columns: Any,
+        *,
+        optional_columns: Any = (),
+        target_source_ids: Any = None,
+        start_row_group: int = 0,
+    ) -> Any:
+        if EPOCH_PHOTOMETRY_PREFIX in key:
+            ep_calls.append((tuple(columns), tuple(optional_columns)))
+        return orig_iter(
+            key,
+            columns,
+            optional_columns=optional_columns,
+            target_source_ids=target_source_ids,
+            start_row_group=start_row_group,
+        )
+
+    client_clean.iter_row_groups = _spy_iter_row_groups  # type: ignore[method-assign]
+
+    rep_clean = run_scal_b1_validation(
+        manifest_path=manifest,
+        output_json_path=tmp_path / "b1_ccd_clean.json",
+        client=client_clean,
+        min_b1a_sources=2,
+        min_b1b_sources=6,
+        min_ccd_subsample_sources=4,
+        use_tess_point=False,
+        b1a_linked_artifact_path=linked_b1a,
+        is_synthetic=True,
+        verbose=False,
+    )
+    assert len(ep_calls) == 2
+    main_cols, main_opt = ep_calls[0]
+    sub_cols, _ = ep_calls[1]
+    assert "phot_ccd_proc_flags" not in main_cols
+    assert "phot_ccd_proc_flags" not in main_opt
+    assert "phot_ccd_proc_flags" in sub_cols
+    assert "transit_proc_flags" not in sub_cols
+
+    sub_clean = rep_clean["b1b_metrics"]["phot_ccd_proc_flags_subsample"]
+    assert sub_clean["n_sources"] == 4
+    assert sub_clean["n_transits"] == 12
+    assert sum(sub_clean["strata_counts"].values()) == 4
+    assert len(sub_clean["strata_counts"]) >= 2
+    assert sub_clean["uncovered_corruption_transits"] == 0
+    assert sub_clean["alert_uncovered_corruption_gt_1pct"] is False
+    assert rep_clean["b1b_metrics"]["phot_ccd_proc_flags_bit_audit"] == sub_clean["bit_audit"]
+
+    # Caso 2: corrupcion no cubierta > 1% en tránsitos válidos
+    client_dirty = GaiaDR4VOParquetClient(
+        synthetic_tables=_build_synthetic_b1b_only_tables(ccd_flags_valid=4)
+    )
+    rep_dirty = run_scal_b1_validation(
+        manifest_path=manifest,
+        output_json_path=tmp_path / "b1_ccd_dirty.json",
+        client=client_dirty,
+        min_b1a_sources=2,
+        min_b1b_sources=6,
+        min_ccd_subsample_sources=4,
+        use_tess_point=False,
+        b1a_linked_artifact_path=linked_b1a,
+        is_synthetic=True,
+        verbose=False,
+    )
+    sub_dirty = rep_dirty["b1b_metrics"]["phot_ccd_proc_flags_subsample"]
+    assert sub_dirty["uncovered_corruption_transits"] == 12
+    assert sub_dirty["uncovered_corruption_fraction"] == pytest.approx(1.0)
+    assert sub_dirty["alert_uncovered_corruption_gt_1pct"] is True
+
+
+def test_synthetic_b1a_linked_artifact_mode_and_validation_errors(tmp_path: Path) -> None:
+    """Verifica b1a_source_mode='linked_artifact' con SHA-256 real y rechazo de artefactos invalidos."""
+    import hashlib
+
+    manifest = _build_canonical_policy_a_manifest()
+    linked_ok = _write_synthetic_linked_b1a(tmp_path, manifest, b1a_passed=True)
+    expected_sha = hashlib.sha256(linked_ok.read_bytes()).hexdigest()
+
+    # El cliente NO contiene CommandedScanLaw ni EpochAstrometryGoldenSample
+    client = GaiaDR4VOParquetClient(synthetic_tables=_build_synthetic_b1b_only_tables())
+    rep = run_scal_b1_validation(
+        manifest_path=manifest,
+        output_json_path=tmp_path / "b1_linked_ok.json",
+        client=client,
+        min_b1a_sources=2,
+        min_b1b_sources=6,
+        min_ccd_subsample_sources=4,
+        use_tess_point=False,
+        b1a_linked_artifact_path=linked_ok,
+        is_synthetic=True,
+        verbose=False,
+    )
+    assert rep["b1a_source_mode"] == "linked_artifact"
+    assert rep["b1a_artifact_sha256"] == expected_sha
+    assert rep["b1a_passed"] is True
+    assert rep["b1a_metrics"]["n_joined_sources"] == 500
+    assert rep["partition_manifest_sha256"] == manifest.compute_sha256()
+    assert rep["b1_frozen_rule_sha256"] is None
+
+    linked_fail = _write_synthetic_linked_b1a(tmp_path / "sub_fail", manifest, b1a_passed=False)
+    with pytest.raises(ValueError, match="b1a_passed"):
+        run_scal_b1_validation(
+            manifest_path=manifest,
+            output_json_path=tmp_path / "b1_linked_fail.json",
+            client=client,
+            min_b1a_sources=2,
+            min_b1b_sources=6,
+            use_tess_point=False,
+            b1a_linked_artifact_path=linked_fail,
+            is_synthetic=True,
+            verbose=False,
+        )
+
+    linked_bad_sha = _write_synthetic_linked_b1a(
+        tmp_path / "sub_sha", manifest, b1a_passed=True, manifest_sha256="0" * 64
+    )
+    with pytest.raises(ValueError, match="manifest_sha256"):
+        run_scal_b1_validation(
+            manifest_path=manifest,
+            output_json_path=tmp_path / "b1_linked_bad_sha.json",
+            client=client,
+            min_b1a_sources=2,
+            min_b1b_sources=6,
+            use_tess_point=False,
+            b1a_linked_artifact_path=linked_bad_sha,
+            is_synthetic=True,
+            verbose=False,
+        )
