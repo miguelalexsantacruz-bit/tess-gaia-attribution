@@ -89,8 +89,14 @@ class Level1NoiseParams:
 class RuntimeProfile:
     """Perfil de recursos de computo para ejecucion local o en Google Colab.
 
-    Nota: `use_gpu=True` solo aplica si en el futuro se porta el nucleo a
-    PyTorch/JAX o se descongela Nivel 2 tras superar la compuerta de la Seccion 7.5.
+    Referencia: Decisiones 005 y 008 (derogacion del veto previo a GPU en Colab).
+    Todos los runtimes de Colab (`colab_cpu`, `colab_high_ram`, `colab_gpu`) estan
+    autorizados en C1 y compuertas posteriores segun el cuello de botella real:
+    - Cargas acotadas por I/O de red (HTTP Range/PyArrow) o codigo NumPy/SciPy
+      no se aceleran automaticamente en GPU sin portar kernels a PyTorch, JAX o CuPy.
+    - Cualquier kernel portado a GPU (`use_gpu=True`) debe operar obligatoriamente en
+      `float64` y superar prueba unitaria de equivalencia CPU vs. GPU (`atol <= 1e-10`
+      en log-verosimilitudes; `atol <= 1e-6` en potencia MC con RNG/CRN alineado).
     """
 
     n_workers: int
