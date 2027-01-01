@@ -83,6 +83,7 @@ def _evaluate_s0_branch(
         noise_params=noise_params,
         n_mc=n_mc,
         seed=seed,
+        compute_refutation=False,
         constants=constants,
     )
     passes = bool(
@@ -362,6 +363,7 @@ def _evaluate_s0_single_phase_branch(
         noise_params=noise_params,
         n_mc=n_mc,
         seed=seed,
+        compute_refutation=False,
         constants=constants,
     )
     regime_b3 = bool(grid.gaia_phase_lost or power_res.gaia_phase_lost)

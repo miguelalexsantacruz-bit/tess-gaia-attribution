@@ -2800,3 +2800,227 @@ def test_synthetic_s0_sensitivity_matrix_18_specs_and_parquet_json(tmp_path: Pat
             "fail_frac_pidet_1sec",
         ):
             assert col_req in cols
+
+
+def test_synthetic_s0_n_workers_2_matches_n_workers_1_identically(tmp_path: Path) -> None:
+    """Verifica que n_workers=2 produce exactamente el mismo s0_summary que n_workers=1 (SINTETICO)."""
+    import os
+    from tess_gaia_attribution.diagnostics.s0_runner import build_default_s0_sensitivity_specs
+
+    manifest = _build_canonical_policy_a_manifest()
+    b1_json = tmp_path / "b1_valid_mp.json"
+    b1_json.write_text(json.dumps(_build_synthetic_valid_b1_payload()), encoding="utf-8")
+    synth_tables = _build_synthetic_in_memory_dr4_tables()
+    specs = build_default_s0_sensitivity_specs(DEFAULT_PROVISIONAL_L1_NOISE)
+    one_spec = [specs[0]]
+
+    with pytest.raises(ValueError, match="n_workers"):
+        with GaiaDR4VOParquetClient(
+            synthetic_tables=synth_tables, cache_dir=tmp_path / "cache_bad"
+        ) as bad_client:
+            run_sdev_pretest_s0(
+                manifest_path=manifest,
+                b1_validation_json_path=b1_json,
+                output_pairs_parquet_path=None,
+                output_summary_json_path=tmp_path / "bad_summary.json",
+                client=bad_client,
+                max_physical_pairs=2,
+                m_t0=4,
+                n_mc=16,
+                n_boot=80,
+                run_sensitivity_matrix=False,
+                use_tess_point=False,
+                is_synthetic=True,
+                verbose=False,
+                n_workers=0,
+            )
+
+    prev_omp = os.environ.get("OMP_NUM_THREADS")
+    pq_w1 = (tmp_path / "w1_pairs.parquet") if _HAS_PYARROW else None
+    pq_w2 = (tmp_path / "w2_pairs.parquet") if _HAS_PYARROW else None
+
+    with GaiaDR4VOParquetClient(
+        synthetic_tables=synth_tables, cache_dir=tmp_path / "cache_w1"
+    ) as client_w1:
+        res_w1 = run_sdev_pretest_s0(
+            manifest_path=manifest,
+            b1_validation_json_path=b1_json,
+            output_pairs_parquet_path=pq_w1,
+            output_summary_json_path=tmp_path / "w1_summary.json",
+            client=client_w1,
+            max_physical_pairs=2,
+            m_t0=4,
+            n_mc=16,
+            n_boot=80,
+            run_sensitivity_matrix=True,
+            sensitivity_specs=one_spec,
+            use_tess_point=False,
+            is_synthetic=True,
+            verbose=False,
+            n_workers=1,
+        )
+
+    with GaiaDR4VOParquetClient(
+        synthetic_tables=synth_tables, cache_dir=tmp_path / "cache_w2"
+    ) as client_w2:
+        res_w2 = run_sdev_pretest_s0(
+            manifest_path=manifest,
+            b1_validation_json_path=b1_json,
+            output_pairs_parquet_path=pq_w2,
+            output_summary_json_path=tmp_path / "w2_summary.json",
+            client=client_w2,
+            max_physical_pairs=2,
+            m_t0=4,
+            n_mc=16,
+            n_boot=80,
+            run_sensitivity_matrix=True,
+            sensitivity_specs=one_spec,
+            use_tess_point=False,
+            is_synthetic=True,
+            verbose=False,
+            n_workers=2,
+        )
+
+    assert os.environ.get("OMP_NUM_THREADS") == prev_omp
+    assert res_w2 == res_w1
+
+
+def test_synthetic_s0_checkpoint_resume_zero_client_reads_no_g_flux(tmp_path: Path) -> None:
+    """Verifica reanudacion con checkpoint_dir (1->2 specs): 0 lecturas al cliente, sin g_flux e identico a corrida limpia."""
+    from tess_gaia_attribution.diagnostics.s0_runner import build_default_s0_sensitivity_specs
+
+    manifest = _build_canonical_policy_a_manifest()
+    b1_json = tmp_path / "b1_valid_ckpt.json"
+    b1_json.write_text(json.dumps(_build_synthetic_valid_b1_payload()), encoding="utf-8")
+    synth_tables = _build_synthetic_in_memory_dr4_tables()
+    specs = build_default_s0_sensitivity_specs(DEFAULT_PROVISIONAL_L1_NOISE)
+    two_specs = [specs[0], specs[-1]]
+
+    ckpt_root = tmp_path / "s0_checkpoints"
+    pq_ckpt = (tmp_path / "ckpt_pairs.parquet") if _HAS_PYARROW else None
+    pq_clean = (tmp_path / "clean_pairs.parquet") if _HAS_PYARROW else None
+
+    # 1) Corrida parcial (1 de 2 specs) escribiendo checkpoints A, B y C(spec 0)
+    with GaiaDR4VOParquetClient(
+        synthetic_tables=synth_tables, cache_dir=tmp_path / "cache_ckpt"
+    ) as client_partial:
+        res_partial = run_sdev_pretest_s0(
+            manifest_path=manifest,
+            b1_validation_json_path=b1_json,
+            output_pairs_parquet_path=pq_ckpt,
+            output_summary_json_path=tmp_path / "partial_summary.json",
+            client=client_partial,
+            max_physical_pairs=2,
+            m_t0=4,
+            n_mc=20,
+            n_boot=100,
+            run_sensitivity_matrix=True,
+            sensitivity_specs=[two_specs[0]],
+            use_tess_point=False,
+            is_synthetic=True,
+            verbose=False,
+            checkpoint_dir=ckpt_root,
+        )
+    assert set(res_partial["sensitivity_matrix"].keys()) == {two_specs[0]["name"]}
+
+    def _assert_no_g_flux_in_obj(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                assert "g_flux" not in str(k).lower(), f"Clave g_flux prohibida en checkpoint: {k!r}"
+                _assert_no_g_flux_in_obj(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _assert_no_g_flux_in_obj(item)
+
+    ckpt_subdirs = [p for p in ckpt_root.iterdir() if p.is_dir() and p.name.startswith("s0_ckpt_")]
+    assert len(ckpt_subdirs) == 1
+    run_ckpt_dir = ckpt_subdirs[0]
+    assert (run_ckpt_dir / "prepared_bundle.json").exists()
+    assert (run_ckpt_dir / "prepared_arrays.npz").exists()
+    assert (run_ckpt_dir / "canonical_summary.json").exists()
+    assert (run_ckpt_dir / f"sens_{two_specs[0]['name']}.json").exists()
+    assert not (run_ckpt_dir / f"sens_{two_specs[1]['name']}.json").exists()
+
+    # 2) Reanudacion con 2 specs: espiar que el cliente reciba EXACTAMENTE 0 lecturas
+    with GaiaDR4VOParquetClient(
+        synthetic_tables=synth_tables, cache_dir=tmp_path / "cache_resume_unused"
+    ) as client_resume:
+        client_read_calls: list[str] = []
+
+        def _forbid_read(method_name: str) -> Any:
+            def _raiser(*_a: Any, **_kw: Any) -> Any:
+                client_read_calls.append(method_name)
+                raise AssertionError(f"Lectura inesperada al cliente en reanudacion: {method_name}")
+
+            return _raiser
+
+        for m_name in (
+            "list_product_regions",
+            "list_parquet_keys",
+            "open_parquet_file",
+            "inspect_schema_and_xml",
+            "read_key_columns",
+            "iter_row_groups",
+            "find_companion_keys",
+        ):
+            setattr(client_resume, m_name, _forbid_read(m_name))
+
+        res_resumed = run_sdev_pretest_s0(
+            manifest_path=manifest,
+            b1_validation_json_path=b1_json,
+            output_pairs_parquet_path=pq_ckpt,
+            output_summary_json_path=tmp_path / "resumed_summary.json",
+            client=client_resume,
+            max_physical_pairs=2,
+            m_t0=4,
+            n_mc=20,
+            n_boot=100,
+            run_sensitivity_matrix=True,
+            sensitivity_specs=two_specs,
+            use_tess_point=False,
+            is_synthetic=True,
+            verbose=False,
+            checkpoint_dir=ckpt_root,
+        )
+        assert client_read_calls == []
+        assert client_resume.total_bytes_downloaded == 0
+        assert client_resume.total_range_requests == 0
+
+    # Inspeccionar TODOS los archivos de checkpoint tras reanudacion: solo JSON/NPZ sin pickle ni g_flux
+    ckpt_files = sorted(run_ckpt_dir.iterdir())
+    assert (run_ckpt_dir / f"sens_{two_specs[1]['name']}.json").exists()
+    for fpath in ckpt_files:
+        assert fpath.suffix in (".json", ".npz"), f"Formato inesperado en checkpoint: {fpath.name}"
+        if fpath.suffix == ".json":
+            parsed = json.loads(fpath.read_text(encoding="utf-8"))
+            _assert_no_g_flux_in_obj(parsed)
+        else:
+            with np.load(fpath, allow_pickle=False) as npz_f:
+                for arr_key in npz_f.files:
+                    assert "g_flux" not in arr_key.lower()
+
+    # 3) Corrida limpia sin checkpoints con las mismas 2 specs -> resumen identico
+    clean_out_dir = tmp_path / "clean_run"
+    with GaiaDR4VOParquetClient(
+        synthetic_tables=synth_tables, cache_dir=tmp_path / "cache_clean"
+    ) as client_clean:
+        res_clean = run_sdev_pretest_s0(
+            manifest_path=manifest,
+            b1_validation_json_path=b1_json,
+            output_pairs_parquet_path=pq_clean,
+            output_summary_json_path=clean_out_dir / "clean_summary.json",
+            client=client_clean,
+            max_physical_pairs=2,
+            m_t0=4,
+            n_mc=20,
+            n_boot=100,
+            run_sensitivity_matrix=True,
+            sensitivity_specs=two_specs,
+            use_tess_point=False,
+            is_synthetic=True,
+            verbose=False,
+            checkpoint_dir=None,
+        )
+
+    assert not any(p.name.startswith("s0_ckpt_") for p in clean_out_dir.iterdir())
+    assert res_resumed == res_clean

@@ -17,7 +17,7 @@ from scipy.special import logsumexp
 
 from ..config import C1Constants, Level1NoiseParams
 from ..types import EphemerisGrid, Level1PowerResult, ScanMaskResult
-from .likelihood import _build_half_normal_quadrature, _epoch_mixture_logpdf
+from .likelihood import _LOG_2PI, _build_half_normal_quadrature
 from .templates import EclipseTemplate
 
 _LN_BF_DET_THRESHOLD: float = 3.0
@@ -73,7 +73,7 @@ def _batch_mc_ln_bf_fixed_depth(
     Comparte exactamente los mismos nodos `(f_0, sigma_{jit,astro})` entre `L_{1,var}` y `L_{1,const}`,
     garantizando `ln BF == 0.0` cuando `s_mat == 0` en todo el soporte.
     """
-    m_mc, n_clean = flux_mc.shape
+    m_mc, _ = flux_mc.shape
     row_has_transit = np.any(s_mat > 0.0, axis=1)
     if not np.any(row_has_transit) or delta_g <= 0.0:
         return np.zeros(m_mc, dtype=np.float64)
@@ -112,55 +112,95 @@ def _batch_mc_ln_bf_fixed_depth(
     log_w_nuis = np.log(w_nuis / float(np.sum(w_nuis)))
     k_nuis = f0_vec.size
 
-    # Varianza (K, N_clean)
+    # Varianza (K, N_clean) y log(var_ke)
     var_ke = (sigma_clean[None, :] ** 2) + ((f0_vec[:, None] ** 2) * jit_sq_vec[:, None])
+    log_var_ke = np.log(var_ke)
 
-    # L_{1,const} para las M realizaciones: (M, K, N_clean)
-    ll_const_mke = _epoch_mixture_logpdf(
-        flux=flux_mc[:, None, :],
-        mu=f0_vec[None, :, None],
-        var_in=var_ke[None, :, :],
-        f0=f0_vec[None, :, None],
-        p_out=noise_params.p_out,
-        sigma_out=noise_params.sigma_out,
+    # Transponer flux_mc una sola vez a disposicion C-contigua (N_clean, M)
+    flux_em = np.ascontiguousarray(flux_mc.T, dtype=np.float64)
+
+    # L_{1,const} para las M realizaciones en disposicion (K, N_clean, M)
+    res_const_kem = flux_em[None, :, :] - f0_vec[:, None, None]
+    ll_in_const_kem = -0.5 * (
+        (res_const_kem * res_const_kem) / var_ke[:, :, None]
+        + log_var_ke[:, :, None]
+        + _LOG_2PI
     )
-    ll_const_mk = np.sum(ll_const_mke, axis=2)  # (M, K)
+    p_out = float(noise_params.p_out)
+    if p_out > 0.0:
+        log_1m_p_out = float(np.log(1.0 - p_out))
+        log_p_out = float(np.log(p_out))
+        var_out_k = np.maximum((f0_vec * float(noise_params.sigma_out)) ** 2, 1e-30)
+        log_var_out_k = np.log(var_out_k)
+        ll_out_kem = -0.5 * (
+            (res_const_kem * res_const_kem) / var_out_k[:, None, None]
+            + log_var_out_k[:, None, None]
+            + _LOG_2PI
+        )
+        log_p_out_plus_ll_out_kem: np.ndarray | None = log_p_out + ll_out_kem
+        ll_const_kem = np.logaddexp(
+            log_1m_p_out + ll_in_const_kem,
+            log_p_out_plus_ll_out_kem,
+        )
+    else:
+        log_1m_p_out = 0.0
+        log_p_out_plus_ll_out_kem = None
+        ll_const_kem = ll_in_const_kem
+
+    ll_const_mk = np.ascontiguousarray(np.sum(ll_const_kem, axis=1).T)  # (M, K)
     ln_l1_const_m = logsumexp(ll_const_mk + log_w_nuis[None, :], axis=1)  # (M,)
 
     hit_rows = np.where(row_has_transit)[0]
     s_hit = s_mat[hit_rows]  # (G_hit, N_clean)
     local_g, col_e = np.nonzero(s_hit > 0.0)
     s_nz = s_hit[local_g, col_e]  # (N_nz,)
-    n_nz = s_nz.size
     g_hit_count = hit_rows.size
 
+    # Deduplicar exactamente pares (col_e, s_nz) presentes en s_hit > 0.0
+    pair_dtype = np.dtype([("col_e", np.int64), ("s_nz", np.float64)])
+    pairs_nz = np.empty(s_nz.size, dtype=pair_dtype)
+    pairs_nz["col_e"] = col_e
+    pairs_nz["s_nz"] = s_nz
+    uniq_pairs, inv_uniq_raw = np.unique(pairs_nz, return_inverse=True)
+    inv_uniq = np.asarray(inv_uniq_raw, dtype=np.int64).ravel()
+    uniq_col_e = uniq_pairs["col_e"]  # (N_uniq,)
+    uniq_s = uniq_pairs["s_nz"]  # (N_uniq,)
+    n_uniq = uniq_s.size
+
     inc_mat_t = csr_matrix(
-        (np.ones(n_nz, dtype=np.float64), (local_g, np.arange(n_nz, dtype=np.int64))),
-        shape=(g_hit_count, n_nz),
+        (np.ones(inv_uniq.size, dtype=np.float64), (local_g, inv_uniq)),
+        shape=(g_hit_count, n_uniq),
     )
 
     log_w_hit = np.log(eph_weights[hit_rows])  # (G_hit,)
     w_empty = float(np.sum(eph_weights[~row_has_transit]))
 
-    # Mantener eje M contiguo en segunda dimension (N_nz, M) para multiplicacion CSR directa sin copias
-    flux_nzm = np.ascontiguousarray(flux_mc[:, col_e].T)  # (N_nz, M)
+    # Mantener eje M contiguo en segunda dimension (N_uniq, M) para multiplicacion CSR directa
+    flux_um = np.ascontiguousarray(flux_em[uniq_col_e])  # (N_uniq, M)
     ll_hit_mk = np.empty((m_mc, k_nuis), dtype=np.float64)
 
     for k_idx in range(k_nuis):
         f0_k = float(f0_vec[k_idx])
-        mu_nz = f0_k * (1.0 - float(delta_g) * s_nz)  # (N_nz,)
-        var_nz = var_ke[k_idx, col_e]  # (N_nz,)
-        ll_var_nzm = _epoch_mixture_logpdf(
-            flux=flux_nzm,
-            mu=mu_nz[:, None],
-            var_in=var_nz[:, None],
-            f0=np.asarray(f0_k, dtype=np.float64),
-            p_out=noise_params.p_out,
-            sigma_out=noise_params.sigma_out,
+        mu_u = f0_k * (1.0 - float(delta_g) * uniq_s)  # (N_uniq,)
+        var_u = var_ke[k_idx, uniq_col_e]  # (N_uniq,)
+        log_var_u = log_var_ke[k_idx, uniq_col_e]  # (N_uniq,)
+        res_in_um = flux_um - mu_u[:, None]
+        ll_in_um = -0.5 * (
+            (res_in_um * res_in_um) / var_u[:, None]
+            + log_var_u[:, None]
+            + _LOG_2PI
         )
-        ll_const_nzm = ll_const_mke[:, k_idx, col_e].T  # (N_nz, M)
-        diff_nzm = np.ascontiguousarray(ll_var_nzm - ll_const_nzm)
-        delta_ll_gm = inc_mat_t.dot(diff_nzm)  # (G_hit, M) en C++
+        if log_p_out_plus_ll_out_kem is not None:
+            ll_var_um = np.logaddexp(
+                log_1m_p_out + ll_in_um,
+                log_p_out_plus_ll_out_kem[k_idx, uniq_col_e],
+            )
+        else:
+            ll_var_um = ll_in_um
+
+        ll_const_um = ll_const_kem[k_idx, uniq_col_e]  # (N_uniq, M)
+        diff_um = np.ascontiguousarray(ll_var_um - ll_const_um)
+        delta_ll_gm = inc_mat_t.dot(diff_um)  # (G_hit, M) en C++
         weighted_gm = delta_ll_gm + log_w_hit[:, None]
         max_m = np.max(weighted_gm, axis=0)  # (M,)
         lse_delta_m = max_m + np.log(np.sum(np.exp(weighted_gm - max_m[None, :]), axis=0))
@@ -187,6 +227,7 @@ def compute_level1_power(
     scan_mask: ScanMaskResult | None = None,
     n_mc: int = 200,
     seed: int = 20260404,
+    compute_refutation: bool = True,
     constants: C1Constants = C1Constants(),
 ) -> Level1PowerResult:
     """Evalua el poder esperado de deteccion y refutacion en Nivel 1 SIN recibir flujos (Ec. 4.4)."""
@@ -282,9 +323,6 @@ def compute_level1_power(
     noise_out = (f0_ref_e_s * noise_params.sigma_out) * z_outlier
     noise_mc = np.where(is_out_mc, noise_out, noise_in)
 
-    # Bajo H_0 (fuente constante en banda G)
-    flux_h0 = f0_ref_e_s + noise_mc
-
     # Bajo H_k: muestreo jerarquico CRN alineado con la factorizacion p(P) * p(T_mid | P)
     # (modo con u_mode -> P marginal con u_p -> T_mid | P con u_t)
     phi_draw_idx = np.zeros(n_mc, dtype=np.int64)
@@ -349,18 +387,22 @@ def compute_level1_power(
         delta_g=delta_g,
         noise_params=noise_params,
     )
-    ln_bf_h0 = _batch_mc_ln_bf_fixed_depth(
-        flux_mc=flux_h0,
-        sigma_clean=sig_arr,
-        f0_ref=f0_ref_e_s,
-        s_mat=s_mat,
-        eph_weights=w_phi,
-        delta_g=delta_g,
-        noise_params=noise_params,
-    )
-
     pi_det = float(np.mean(ln_bf_hk > _LN_BF_DET_THRESHOLD))
-    pi_ref = float(np.mean(ln_bf_h0 < _LN_BF_REF_THRESHOLD))
+
+    if compute_refutation:
+        flux_h0 = f0_ref_e_s + noise_mc
+        ln_bf_h0 = _batch_mc_ln_bf_fixed_depth(
+            flux_mc=flux_h0,
+            sigma_clean=sig_arr,
+            f0_ref=f0_ref_e_s,
+            s_mat=s_mat,
+            eph_weights=w_phi,
+            delta_g=delta_g,
+            noise_params=noise_params,
+        )
+        pi_ref = float(np.mean(ln_bf_h0 < _LN_BF_REF_THRESHOLD))
+    else:
+        pi_ref = 0.0
 
     phase_lost = bool(
         ephemeris_grid.gaia_phase_lost
@@ -383,6 +425,10 @@ def compute_level1_power(
         pi_ref=pi_ref,
         delta_g_ref=float(delta_g),
         lacks_power=bool(pi_det < _MIN_POWER_FLOOR),
-        can_refute=bool(pi_ref >= _MIN_REFUTE_POWER and e_n_in >= constants.s0_min_e_nin),
+        can_refute=bool(
+            compute_refutation
+            and pi_ref >= _MIN_REFUTE_POWER
+            and e_n_in >= constants.s0_min_e_nin
+        ),
         gaia_phase_lost=phase_lost,
     )

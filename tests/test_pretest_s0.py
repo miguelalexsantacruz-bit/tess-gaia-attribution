@@ -714,3 +714,269 @@ def test_cluster_bootstrap_bca_poststratification_fallbacks_and_scope_rule() -> 
     assert dec_b["scope_restricted_global_1sec"] is False
     assert dec_b["scope_restricted_bin_0p80_1p20_1sec"] is None
     assert dec_b["scope_restricted_to_multisector_or_wide"] is False
+
+
+def test_compute_level1_power_refutation_flag_bit_identical_detection() -> None:
+    """Verifica que compute_refutation=False conserva pi_det y metricas bit a bit identicas (SINTETICO)."""
+    from tess_gaia_attribution.level1.ephemeris_grid import build_ephemeris_grid
+    from tess_gaia_attribution.level1.power import compute_level1_power
+
+    t0 = 1800.0
+    period = 3.0
+    d_tess = 0.15
+    in_t = t0 + np.array([10, 14, 18, 22], dtype=np.float64) * period
+    ramp_t = in_t + 0.065
+    out_t = t0 + (np.arange(10, 34, dtype=np.float64) + 0.45) * period
+    t_clean = np.sort(np.concatenate((in_t, ramp_t, out_t)))
+    sigma_clean = np.full(t_clean.size, 12.0, dtype=np.float64)
+    f0_ref = 6500.0
+
+    eph_mix = EphemerisMixture(
+        modes=(EphemerisMode("P", t0, period, np.diag([(1.5e-3) ** 2, (2.0e-5) ** 2])),),
+        d_tess_d=d_tess,
+        t_exp_tess_d=10.0 / 1440.0,
+    )
+    grid = build_ephemeris_grid(mixture=eph_mix, t_gaia_clean_btjd=t_clean)
+    tmpl = TrapezoidalTemplate(d_eff_d=d_tess, tau_d=0.03)
+    noise = Level1NoiseParams(
+        p_out=0.03,
+        sigma_out=0.10,
+        sigma_jit_inst=0.003,
+        sigma_act=0.002,
+    )
+
+    res_true = compute_level1_power(
+        t_clean_btjd=t_clean,
+        sigma_clean_e_s=sigma_clean,
+        f0_ref_e_s=f0_ref,
+        ephemeris_grid=grid,
+        template=tmpl,
+        delta_g=0.20,
+        noise_params=noise,
+        n_mc=150,
+        seed=20261231,
+        compute_refutation=True,
+    )
+    res_false = compute_level1_power(
+        t_clean_btjd=t_clean,
+        sigma_clean_e_s=sigma_clean,
+        f0_ref_e_s=f0_ref,
+        ephemeris_grid=grid,
+        template=tmpl,
+        delta_g=0.20,
+        noise_params=noise,
+        n_mc=150,
+        seed=20261231,
+        compute_refutation=False,
+    )
+
+    assert res_true.pi_ref > 0.80
+    assert res_true.can_refute is True
+
+    assert res_false.pi_det == res_true.pi_det
+    assert res_false.e_n_in_clean == res_true.e_n_in_clean
+    assert res_false.snr_g_median == res_true.snr_g_median
+    assert res_false.snr_g_mean == res_true.snr_g_mean
+    assert res_false.n_eff == res_true.n_eff
+    assert res_false.lacks_power is res_true.lacks_power
+    assert res_false.gaia_phase_lost is res_true.gaia_phase_lost
+    assert res_false.pi_ref == 0.0
+    assert res_false.can_refute is False
+
+
+def _direct_reference_batch_mc_ln_bf_fixed_depth(
+    flux_mc: np.ndarray,
+    sigma_clean: np.ndarray,
+    f0_ref: float,
+    s_mat: np.ndarray,
+    eph_weights: np.ndarray,
+    delta_g: float,
+    noise_params: Level1NoiseParams,
+) -> np.ndarray:
+    """Referencia directa SINTETICA sin deduplicacion de `_batch_mc_ln_bf_fixed_depth`."""
+    from numpy.polynomial.legendre import leggauss
+    from scipy.sparse import csr_matrix
+    from scipy.special import logsumexp
+    from tess_gaia_attribution.level1.likelihood import (
+        _build_half_normal_quadrature,
+        _epoch_mixture_logpdf,
+    )
+
+    m_mc, _ = flux_mc.shape
+    row_has_transit = np.any(s_mat > 0.0, axis=1)
+    if not np.any(row_has_transit) or delta_g <= 0.0:
+        return np.zeros(m_mc, dtype=np.float64)
+
+    var_ref = (sigma_clean ** 2) + ((f0_ref * noise_params.sigma_jit_inst) ** 2)
+    sig_f0 = float((np.sum(1.0 / np.maximum(var_ref, 1e-30))) ** (-0.5))
+    du = max(5e-4, sig_f0 / f0_ref)
+    half_u = max(0.35, 8.0 * du, -np.log(max(0.25, 1.0 - 0.8 * delta_g)))
+
+    xi_c, wi_c = leggauss(5)
+    xi_w, wi_w = leggauss(4)
+    core_half = min(half_u, 6.0 * du)
+    breaks = sorted({-half_u, -core_half, core_half, half_u})
+    u_parts: list[np.ndarray] = []
+    w_parts: list[np.ndarray] = []
+    for a, b in zip(breaks[:-1], breaks[1:]):
+        if b - a <= 1e-12:
+            continue
+        is_core = abs(0.5 * (a + b)) < 0.5 * core_half
+        xx, ww = (xi_c, wi_c) if is_core else (xi_w, wi_w)
+        u_parts.append(0.5 * (a + b) + 0.5 * (b - a) * xx)
+        w_parts.append(0.5 * (b - a) * ww)
+
+    u_f0 = np.concatenate(u_parts)
+    w_f0 = np.concatenate(w_parts)
+    w_f0 = w_f0 / float(np.sum(w_f0))
+    f0_nodes = f0_ref * np.exp(u_f0)
+    jit_nodes, jit_weights = _build_half_normal_quadrature(noise_params.sigma_act, n_nodes=3)
+
+    ff0, jja = np.meshgrid(f0_nodes, jit_nodes, indexing="ij")
+    f0_vec = ff0.ravel()
+    jit_sq_vec = (noise_params.sigma_jit_inst ** 2) + (jja.ravel() ** 2)
+    w_nuis = (w_f0[:, None] * jit_weights[None, :]).ravel()
+    log_w_nuis = np.log(w_nuis / float(np.sum(w_nuis)))
+    k_nuis = f0_vec.size
+
+    var_ke = (sigma_clean[None, :] ** 2) + ((f0_vec[:, None] ** 2) * jit_sq_vec[:, None])
+    ll_const_mke = _epoch_mixture_logpdf(
+        flux=flux_mc[:, None, :],
+        mu=f0_vec[None, :, None],
+        var_in=var_ke[None, :, :],
+        f0=f0_vec[None, :, None],
+        p_out=noise_params.p_out,
+        sigma_out=noise_params.sigma_out,
+    )
+    ll_const_mk = np.sum(ll_const_mke, axis=2)
+    ln_l1_const_m = logsumexp(ll_const_mk + log_w_nuis[None, :], axis=1)
+
+    hit_rows = np.where(row_has_transit)[0]
+    s_hit = s_mat[hit_rows]
+    local_g, col_e = np.nonzero(s_hit > 0.0)
+    s_nz = s_hit[local_g, col_e]
+    n_nz = s_nz.size
+    inc_mat_t = csr_matrix(
+        (np.ones(n_nz, dtype=np.float64), (local_g, np.arange(n_nz, dtype=np.int64))),
+        shape=(hit_rows.size, n_nz),
+    )
+    log_w_hit = np.log(eph_weights[hit_rows])
+    w_empty = float(np.sum(eph_weights[~row_has_transit]))
+
+    flux_nzm = np.ascontiguousarray(flux_mc[:, col_e].T)
+    ll_hit_mk = np.empty((m_mc, k_nuis), dtype=np.float64)
+    for k_idx in range(k_nuis):
+        f0_k = float(f0_vec[k_idx])
+        mu_nz = f0_k * (1.0 - float(delta_g) * s_nz)
+        var_nz = var_ke[k_idx, col_e]
+        ll_var_nzm = _epoch_mixture_logpdf(
+            flux=flux_nzm,
+            mu=mu_nz[:, None],
+            var_in=var_nz[:, None],
+            f0=np.asarray(f0_k, dtype=np.float64),
+            p_out=noise_params.p_out,
+            sigma_out=noise_params.sigma_out,
+        )
+        ll_const_nzm = ll_const_mke[:, k_idx, col_e].T
+        diff_nzm = np.ascontiguousarray(ll_var_nzm - ll_const_nzm)
+        delta_ll_gm = inc_mat_t.dot(diff_nzm)
+        weighted_gm = delta_ll_gm + log_w_hit[:, None]
+        max_m = np.max(weighted_gm, axis=0)
+        lse_delta_m = max_m + np.log(np.sum(np.exp(weighted_gm - max_m[None, :]), axis=0))
+        ll_hit_mk[:, k_idx] = ll_const_mk[:, k_idx] + lse_delta_m
+
+    if w_empty > 0.0:
+        ll_tot_mk = np.logaddexp(np.log(w_empty) + ll_const_mk, ll_hit_mk)
+    else:
+        ll_tot_mk = ll_hit_mk
+    ln_l1_var_m = logsumexp(ll_tot_mk + log_w_nuis[None, :], axis=1)
+    return ln_l1_var_m - ln_l1_const_m
+
+
+@pytest.mark.parametrize("p_out_val", [0.0, 0.05])
+def test_batch_mc_ln_bf_fixed_depth_dedup_equivalence_flat_and_ramp(
+    p_out_val: float,
+) -> None:
+    """Verifica equivalencia numerica (atol <= 1e-12) frente a referencia sin deduplicacion (SINTETICO)."""
+    from tess_gaia_attribution.level1.power import _batch_mc_ln_bf_fixed_depth
+
+    rng = np.random.default_rng(20261231)
+    period = 2.5
+    # Plantilla trapezoidal con fondo plano amplio y rampas (d_eff=0.20, tau=0.05 -> plano |dt|<=0.075, rampa 0.075<|dt|<0.125)
+    tmpl = TrapezoidalTemplate(d_eff_d=0.20, tau_d=0.05)
+
+    # Grilla de 48 nodos de efemerides alrededor de t0=100.0 + un modo sin transito en t0=100.60 (w_empty > 0)
+    t_mid_hit = 100.0 + np.linspace(-0.04, 0.04, 42, dtype=np.float64)
+    t_mid_miss = np.full(6, 100.60, dtype=np.float64)
+    t_mid_nodes = np.concatenate((t_mid_hit, t_mid_miss))
+    period_nodes = np.concatenate(
+        (
+            period + np.linspace(-1.0e-5, 1.0e-5, 42, dtype=np.float64),
+            np.full(6, period, dtype=np.float64),
+        )
+    )
+    raw_w = rng.uniform(0.5, 2.0, size=t_mid_nodes.size)
+    eph_weights = raw_w / float(np.sum(raw_w))
+
+    # Epocas limpias SINTETICAS: caen en fondo plano (s == 1), en rampa (0 < s < 1) y fuera de transito (s == 0)
+    t_flat = np.array([100.00, 100.01 + 2.0 * period, 99.99 + 5.0 * period], dtype=np.float64)
+    t_ramp = np.array([100.095 + 1.0 * period, 99.905 + 3.0 * period], dtype=np.float64)
+    t_out = 100.0 + (np.arange(0, 22, dtype=np.float64) + 0.50) * period
+    t_clean = np.sort(np.concatenate((t_flat, t_ramp, t_out)))
+
+    s_mat = np.atleast_2d(tmpl.evaluate(t_clean, t_mid_nodes, period_nodes))
+    assert np.any(s_mat == 1.0), "Debe haber visitas en fondo plano s == 1.0"
+    assert np.any((s_mat > 0.0) & (s_mat < 1.0)), "Debe haber visitas en rampa 0 < s < 1"
+    assert np.any(np.all(s_mat == 0.0, axis=1)), "Debe haber filas vacias con s == 0"
+
+    f0_ref = 5000.0
+    delta_g = 0.20
+    n_clean = t_clean.size
+    m_mc = 96
+    sigma_clean = rng.uniform(55.0, 95.0, size=n_clean)
+
+    noise = Level1NoiseParams(
+        p_out=float(p_out_val),
+        sigma_out=0.12,
+        sigma_jit_inst=0.003,
+        sigma_act=0.002,
+    )
+    # Verificar que existen visitas repetidas en fondo plano para activar deduplicacion (N_uniq < N_nz)
+    s_hit_chk = s_mat[np.any(s_mat > 0.0, axis=1)]
+    _, col_chk = np.nonzero(s_hit_chk > 0.0)
+    s_nz_chk = s_hit_chk[s_hit_chk > 0.0]
+    uniq_chk = np.unique(
+        np.rec.fromarrays([col_chk.astype(np.int64), s_nz_chk], names="c,s")
+    )
+    assert uniq_chk.size < s_nz_chk.size
+
+    # Mezcla de realizaciones sinteticas bajo H_k y H_0 siguiendo noise_params (incluyendo outliers si p_out > 0)
+    drawn_rows = rng.integers(0, s_mat.shape[0], size=m_mc)
+    mu_mc = f0_ref * (1.0 - delta_g * s_mat[drawn_rows])
+    mu_mc[m_mc // 2 :] = f0_ref
+    is_out = rng.random((m_mc, n_clean)) < p_out_val
+    flux_in = mu_mc + rng.normal(0.0, 1.0, size=(m_mc, n_clean)) * np.sqrt(
+        sigma_clean[None, :] ** 2 + (f0_ref * 0.0035) ** 2
+    )
+    flux_out = f0_ref + rng.normal(0.0, f0_ref * 0.12, size=(m_mc, n_clean))
+    flux_mc = np.where(is_out, flux_out, flux_in)
+
+    ref_ln_bf = _direct_reference_batch_mc_ln_bf_fixed_depth(
+        flux_mc=flux_mc,
+        sigma_clean=sigma_clean,
+        f0_ref=f0_ref,
+        s_mat=s_mat,
+        eph_weights=eph_weights,
+        delta_g=delta_g,
+        noise_params=noise,
+    )
+    opt_ln_bf = _batch_mc_ln_bf_fixed_depth(
+        flux_mc=flux_mc,
+        sigma_clean=sigma_clean,
+        f0_ref=f0_ref,
+        s_mat=s_mat,
+        eph_weights=eph_weights,
+        delta_g=delta_g,
+        noise_params=noise,
+    )
+    np.testing.assert_allclose(opt_ln_bf, ref_ln_bf, rtol=0.0, atol=1.0e-12)

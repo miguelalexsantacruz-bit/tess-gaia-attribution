@@ -19,15 +19,19 @@ REGLAS ESTRICTAS (Decisiones 002, 004, 005 y 006 / AGENTS.md):
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict
 import gc
 import hashlib
 import importlib.util
 import json
+import multiprocessing
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 from typing import Any
 
 import numpy as np
@@ -3576,6 +3580,524 @@ def _gs_key_region_token(gs_key: str) -> str:
     return ""
 
 
+_BLAS_THREAD_ENV_VARS: tuple[str, ...] = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+)
+_FORBIDDEN_CKPT_SUBSTRINGS: tuple[str, ...] = (
+    "g_flux",
+    "bp_flux",
+    "rp_flux",
+    "variepochflags",
+)
+_S0_WORKER_STATE: dict[str, Any] | None = None
+
+
+def _init_s0_worker_pool(
+    worker_pairs: list[dict[str, Any]],
+    constants: C1Constants,
+    m_t0: int,
+    m_phase: int,
+    n_mc: int,
+    base_seed: int,
+) -> None:
+    """Inicializa el contexto sin flujos en cada subproceso worker (`spawn`)."""
+    global _S0_WORKER_STATE
+    _S0_WORKER_STATE = {
+        "worker_pairs": worker_pairs,
+        "constants": constants,
+        "m_t0": int(m_t0),
+        "m_phase": int(m_phase),
+        "n_mc": int(n_mc),
+        "base_seed": int(base_seed),
+    }
+
+
+def _evaluate_s0_worker_chunk(
+    task: tuple[int, int, Level1NoiseParams, float, float, float, float, int],
+) -> tuple[int, list[S0PhysicalPairMultiPhaseRecord]]:
+    """Evalua un chunk contiguo `[start_idx, stop_idx)` de pares preparados en un worker `spawn`."""
+    if _S0_WORKER_STATE is None:
+        raise RuntimeError("Contexto _S0_WORKER_STATE no inicializado en worker S0.")
+    (
+        start_idx,
+        stop_idx,
+        spec_noise,
+        spec_period_d,
+        spec_delta_g,
+        spec_rho,
+        spec_sigma_p_1sec_d,
+        seed_offset,
+    ) = task
+    worker_pairs: list[dict[str, Any]] = _S0_WORKER_STATE["worker_pairs"]
+    constants: C1Constants = _S0_WORKER_STATE["constants"]
+    m_t0_val: int = _S0_WORKER_STATE["m_t0"]
+    m_phase_val: int = _S0_WORKER_STATE["m_phase"]
+    n_mc_val: int = _S0_WORKER_STATE["n_mc"]
+    base_seed: int = _S0_WORKER_STATE["base_seed"]
+
+    out_chunk: list[S0PhysicalPairMultiPhaseRecord] = []
+    for pair_idx in range(int(start_idx), int(stop_idx)):
+        wp = worker_pairs[pair_idx]
+        rec = evaluate_physical_pair_multiphase_s0(
+            physical_pair_id=wp["physical_pair_id"],
+            brighter_geometry=wp["br_geom"],
+            brighter_sigma_e_s=wp["br_sigma_e_s"],
+            brighter_scan_angle_rad=wp["br_psi_rad"],
+            brighter_rejected_by_photometry=wp["br_rej_phot"],
+            brighter_f0_ref_e_s=wp["br_f0_ref_e_s"],
+            fainter_geometry=wp["fa_geom"],
+            fainter_sigma_e_s=wp["fa_sigma_e_s"],
+            fainter_scan_angle_rad=wp["fa_psi_rad"],
+            fainter_rejected_by_photometry=wp["fa_rej_phot"],
+            fainter_f0_ref_e_s=wp["fa_f0_ref_e_s"],
+            noise_params=spec_noise,
+            brighter_t_gaia_tcb_d=wp["br_t_tcb_safe"],
+            fainter_t_gaia_tcb_d=wp["fa_t_tcb_safe"],
+            sector_mid_btjd=wp["br_sec_mid_btjd"],
+            t_exp_tess_d=wp["br_t_exp_d"],
+            period_d=float(spec_period_d),
+            duty_cycle=CANONICAL_S0_DUTY_CYCLE,
+            sigma_t0_d=CANONICAL_S0_SIGMA_T0_D,
+            sigma_p_1sec_d=float(spec_sigma_p_1sec_d),
+            sigma_p_multisec_d=CANONICAL_S0_SIGMA_P_MULTISEC_D,
+            rho=float(spec_rho),
+            delta_g=float(spec_delta_g),
+            m_t0=m_t0_val,
+            m_phase=m_phase_val,
+            n_mc=n_mc_val,
+            seed=base_seed + int(seed_offset) + 100 * pair_idx,
+            constants=constants,
+        )
+        out_chunk.append(rec)
+    return int(start_idx), out_chunk
+
+
+def _build_s0_worker_pair_inputs(prepared_pairs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Extrae los insumos estrictamente sin flujos por par para el pool `ProcessPoolExecutor`."""
+    out: list[dict[str, Any]] = []
+    for prep in prepared_pairs:
+        phys = prep["phys"]
+        br = prep["brighter"]
+        fa = prep["fainter"]
+        out.append(
+            {
+                "physical_pair_id": str(phys["physical_pair_id"]),
+                "br_geom": br["geom"],
+                "br_sigma_e_s": br["g_flux_err"],
+                "br_psi_rad": br["psi_rad"],
+                "br_rej_phot": br["rej_phot"],
+                "br_f0_ref_e_s": float(br["comp"]["f0_ref_e_s"]),
+                "br_t_tcb_safe": br["t_tcb_safe"],
+                "br_sec_mid_btjd": float(br["sec_mid_btjd"]),
+                "br_t_exp_d": float(br["t_exp_d"]),
+                "fa_geom": fa["geom"],
+                "fa_sigma_e_s": fa["g_flux_err"],
+                "fa_psi_rad": fa["psi_rad"],
+                "fa_rej_phot": fa["rej_phot"],
+                "fa_f0_ref_e_s": float(fa["comp"]["f0_ref_e_s"]),
+                "fa_t_tcb_safe": fa["t_tcb_safe"],
+            }
+        )
+    return out
+
+
+def _assert_no_forbidden_flux_keys_in_ckpt(obj: Any) -> None:
+    """Bloquea cualquier clave de flujo de epoca (`g_flux`, `bp_flux`, `rp_flux`) en checkpoints S0."""
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            k_low = str(k).lower()
+            for bad in _FORBIDDEN_CKPT_SUBSTRINGS:
+                if bad in k_low:
+                    raise ValueError(
+                        f"Guardia anti-flujos S0: clave prohibida {k!r} en checkpoint."
+                    )
+            _assert_no_forbidden_flux_keys_in_ckpt(v)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _assert_no_forbidden_flux_keys_in_ckpt(item)
+
+
+def _atomic_write_json(dest_path: Path, payload: Mapping[str, Any]) -> None:
+    """Escribe un archivo JSON de forma atomica (archivo temporal + `os.replace`), 100% sin `pickle`."""
+    _assert_no_forbidden_flux_keys_in_ckpt(payload)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_name(f".{dest_path.name}.{os.getpid()}.tmp")
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest_path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def _atomic_write_npz(dest_path: Path, arrays: Mapping[str, np.ndarray]) -> None:
+    """Escribe un archivo `.npz` de forma atomica sin `pickle` (`dtype != object`)."""
+    _assert_no_forbidden_flux_keys_in_ckpt({k: 0 for k in arrays.keys()})
+    for k, arr in arrays.items():
+        if np.asarray(arr).dtype == object:
+            raise ValueError(f"Checkpoint NPZ prohibe arrays object/pickle (clave {k!r}).")
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_name(f".{dest_path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp_path, "wb") as fh:
+            np.savez_compressed(fh, **arrays)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest_path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def _compute_s0_run_fingerprint(
+    *,
+    manifest_sha: str,
+    frozen_rule_sha: str,
+    max_physical_pairs: int,
+    min_low_b_pairs: int,
+    min_mid_b_pairs: int,
+    min_high_b_pairs: int,
+    eff_min_critical_cell_pairs: int,
+    m_t0: int,
+    m_phase: int,
+    n_mc: int,
+    n_boot: int,
+    seed: int,
+    noise_params: Level1NoiseParams,
+) -> str:
+    """Calcula el `run_fingerprint` SHA-256 determinista para los checkpoints S0."""
+    payload = {
+        "manifest_sha": str(manifest_sha),
+        "frozen_rule_sha": str(frozen_rule_sha),
+        "max_physical_pairs": int(max_physical_pairs),
+        "min_low_b_pairs": int(min_low_b_pairs),
+        "min_mid_b_pairs": int(min_mid_b_pairs),
+        "min_high_b_pairs": int(min_high_b_pairs),
+        "eff_min_critical_cell_pairs": int(eff_min_critical_cell_pairs),
+        "m_t0": int(m_t0),
+        "m_phase": int(m_phase),
+        "n_mc": int(n_mc),
+        "n_boot": int(n_boot),
+        "seed": int(seed),
+        "noise_params": {
+            "p_out": float(noise_params.p_out),
+            "sigma_out": float(noise_params.sigma_out),
+            "sigma_jit_inst": float(noise_params.sigma_jit_inst),
+            "sigma_act": float(noise_params.sigma_act),
+            "is_provisional": bool(noise_params.is_provisional),
+        },
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _save_s0_checkpoint_a(
+    ckpt_dir: Path,
+    *,
+    run_fingerprint: str,
+    is_synthetic: bool,
+    prepared_pairs: Sequence[Mapping[str, Any]],
+    selection_attrition: Mapping[str, Any],
+    prefix_10_11_trace: Mapping[str, Any],
+    poststratification_weights: Mapping[str, float],
+    ipw_metadata: Mapping[str, Any],
+    sampling_weights: np.ndarray,
+    pair_strata: Sequence[str],
+    io_stats_selection: Mapping[str, int],
+    partition_records: Sequence[PartitionRecord],
+) -> None:
+    """Guarda Checkpoint A (`prepared_bundle.json` + `prepared_arrays.npz`) 100% sin flujos ni pickle."""
+    pairs_meta: list[dict[str, Any]] = []
+    br_offsets: list[int] = [0]
+    fa_offsets: list[int] = [0]
+    br_sig_parts: list[np.ndarray] = []
+    br_psi_parts: list[np.ndarray] = []
+    br_rej_parts: list[np.ndarray] = []
+    br_tcb_parts: list[np.ndarray] = []
+    fa_sig_parts: list[np.ndarray] = []
+    fa_psi_parts: list[np.ndarray] = []
+    fa_rej_parts: list[np.ndarray] = []
+    fa_tcb_parts: list[np.ndarray] = []
+
+    for prep in prepared_pairs:
+        phys = prep["phys"]
+        comp_meta_by_role: dict[str, dict[str, Any]] = {}
+        for role_name in ("brighter", "fainter"):
+            c_prep = prep[role_name]
+            comp = c_prep["comp"]
+            comp_meta_by_role[role_name] = {
+                "source_id": str(comp["source_id"]),
+                "neighbor_id": str(comp["neighbor_id"]),
+                "ra_deg": float(comp["ra_deg"]),
+                "dec_deg": float(comp["dec_deg"]),
+                "galactic_b_deg": float(comp["galactic_b_deg"]),
+                "ecliptic_lat_deg": float(comp["ecliptic_lat_deg"]),
+                "sep_arcsec": float(comp["sep_arcsec"]),
+                "pa_rad": float(comp["pa_rad"]),
+                "g_mag_star": float(comp["g_mag_star"]),
+                "g_mag_neighbor": float(comp["g_mag_neighbor"]),
+                "f0_ref_e_s": float(comp["f0_ref_e_s"]),
+                "sector_tess_ref": int(c_prep["sec_ref"]),
+                "cad_label": str(c_prep["cad_label"]),
+                "t_exp_d": float(c_prep["t_exp_d"]),
+                "sec_mid_btjd": float(c_prep["sec_mid_btjd"]),
+                "extra_neighbors": [
+                    {
+                        "neighbor_id": str(nb.neighbor_id),
+                        "sep_arcsec": float(nb.sep_arcsec),
+                        "pa_rad": float(nb.pa_rad),
+                        "g_mag": float(nb.g_mag),
+                        "is_synthetic": bool(nb.is_synthetic),
+                    }
+                    for nb in comp["extra_neighbors"]
+                ],
+            }
+
+        br_sig = np.asarray(prep["brighter"]["g_flux_err"], dtype=np.float64)
+        br_sig_parts.append(br_sig)
+        br_psi_parts.append(np.asarray(prep["brighter"]["psi_rad"], dtype=np.float64))
+        br_rej_parts.append(np.asarray(prep["brighter"]["rej_phot"], dtype=bool))
+        br_tcb_parts.append(np.asarray(prep["brighter"]["t_tcb_safe"], dtype=np.float64))
+        br_offsets.append(br_offsets[-1] + int(br_sig.size))
+
+        fa_sig = np.asarray(prep["fainter"]["g_flux_err"], dtype=np.float64)
+        fa_sig_parts.append(fa_sig)
+        fa_psi_parts.append(np.asarray(prep["fainter"]["psi_rad"], dtype=np.float64))
+        fa_rej_parts.append(np.asarray(prep["fainter"]["rej_phot"], dtype=bool))
+        fa_tcb_parts.append(np.asarray(prep["fainter"]["t_tcb_safe"], dtype=np.float64))
+        fa_offsets.append(fa_offsets[-1] + int(fa_sig.size))
+
+        pairs_meta.append(
+            {
+                "physical_pair_id": str(phys["physical_pair_id"]),
+                "gs_key": str(phys["gs_key"]),
+                "is_cross_shard_pair": bool(phys["is_cross_shard_pair"]),
+                "is_oversampled_critical_cell": bool(phys["is_oversampled_critical_cell"]),
+                "is_from_10_11": bool(phys["is_from_10_11"]),
+                "sampling_weight": float(phys["sampling_weight"]),
+                "brighter": comp_meta_by_role["brighter"],
+                "fainter": comp_meta_by_role["fainter"],
+            }
+        )
+
+    npz_arrays = {
+        "sampling_weights": np.asarray(sampling_weights, dtype=np.float64),
+        "br_offsets": np.asarray(br_offsets, dtype=np.int64),
+        "br_sigma_e_s": (
+            np.concatenate(br_sig_parts) if br_sig_parts else np.empty(0, dtype=np.float64)
+        ),
+        "br_psi_rad": (
+            np.concatenate(br_psi_parts) if br_psi_parts else np.empty(0, dtype=np.float64)
+        ),
+        "br_rej_phot": (
+            np.concatenate(br_rej_parts) if br_rej_parts else np.empty(0, dtype=bool)
+        ),
+        "br_t_tcb_safe": (
+            np.concatenate(br_tcb_parts) if br_tcb_parts else np.empty(0, dtype=np.float64)
+        ),
+        "fa_offsets": np.asarray(fa_offsets, dtype=np.int64),
+        "fa_sigma_e_s": (
+            np.concatenate(fa_sig_parts) if fa_sig_parts else np.empty(0, dtype=np.float64)
+        ),
+        "fa_psi_rad": (
+            np.concatenate(fa_psi_parts) if fa_psi_parts else np.empty(0, dtype=np.float64)
+        ),
+        "fa_rej_phot": (
+            np.concatenate(fa_rej_parts) if fa_rej_parts else np.empty(0, dtype=bool)
+        ),
+        "fa_t_tcb_safe": (
+            np.concatenate(fa_tcb_parts) if fa_tcb_parts else np.empty(0, dtype=np.float64)
+        ),
+    }
+    bundle_payload = {
+        "checkpoint_schema": "s0_prepared_v1",
+        "run_fingerprint": str(run_fingerprint),
+        "is_synthetic": bool(is_synthetic),
+        "selection_attrition": dict(selection_attrition),
+        "prefix_10_11_trace": dict(prefix_10_11_trace),
+        "poststratification_weights": {
+            str(k): float(v) for k, v in poststratification_weights.items()
+        },
+        "ipw_metadata": dict(ipw_metadata),
+        "pair_strata": [str(s) for s in pair_strata],
+        "io_stats_selection": {
+            "bytes_downloaded": int(io_stats_selection["bytes_downloaded"]),
+            "range_requests": int(io_stats_selection["range_requests"]),
+        },
+        "partition_records": [
+            {
+                "partition": str(r.partition),
+                "source_id": str(r.source_id),
+                "ra_deg": float(r.ra_deg),
+                "dec_deg": float(r.dec_deg),
+                "role": str(r.role),
+            }
+            for r in partition_records
+        ],
+        "pairs_meta": pairs_meta,
+    }
+    # Escribir primero NPZ y luego el JSON centinela de forma atomica
+    _atomic_write_npz(ckpt_dir / "prepared_arrays.npz", npz_arrays)
+    _atomic_write_json(ckpt_dir / "prepared_bundle.json", bundle_payload)
+
+
+def _try_load_s0_checkpoint_a(
+    ckpt_dir: Path,
+    *,
+    run_fingerprint: str,
+) -> dict[str, Any] | None:
+    """Carga Checkpoint A si existe e iguala `run_fingerprint`; devuelve `None` en caso contrario."""
+    bundle_path = ckpt_dir / "prepared_bundle.json"
+    npz_path = ckpt_dir / "prepared_arrays.npz"
+    if not (bundle_path.exists() and npz_path.exists()):
+        return None
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    if bundle.get("run_fingerprint") != run_fingerprint:
+        return None
+    _assert_no_forbidden_flux_keys_in_ckpt(bundle)
+
+    with np.load(npz_path, allow_pickle=False) as npz_data:
+        _assert_no_forbidden_flux_keys_in_ckpt({k: 0 for k in npz_data.files})
+        sampling_weights = np.asarray(npz_data["sampling_weights"], dtype=np.float64).copy()
+        br_offsets = np.asarray(npz_data["br_offsets"], dtype=np.int64)
+        br_sigma_all = np.asarray(npz_data["br_sigma_e_s"], dtype=np.float64)
+        br_psi_all = np.asarray(npz_data["br_psi_rad"], dtype=np.float64)
+        br_rej_all = np.asarray(npz_data["br_rej_phot"], dtype=bool)
+        br_tcb_all = np.asarray(npz_data["br_t_tcb_safe"], dtype=np.float64)
+        fa_offsets = np.asarray(npz_data["fa_offsets"], dtype=np.int64)
+        fa_sigma_all = np.asarray(npz_data["fa_sigma_e_s"], dtype=np.float64)
+        fa_psi_all = np.asarray(npz_data["fa_psi_rad"], dtype=np.float64)
+        fa_rej_all = np.asarray(npz_data["fa_rej_phot"], dtype=bool)
+        fa_tcb_all = np.asarray(npz_data["fa_t_tcb_safe"], dtype=np.float64)
+
+    is_synth = bool(bundle.get("is_synthetic", False))
+    physical_pairs: list[dict[str, Any]] = []
+    prepared_pairs: list[dict[str, Any]] = []
+
+    for idx_p, p_meta in enumerate(bundle["pairs_meta"]):
+        phys_id = str(p_meta["physical_pair_id"])
+        phys_entry: dict[str, Any] = {
+            "physical_pair_id": phys_id,
+            "gs_key": str(p_meta["gs_key"]),
+            "is_cross_shard_pair": bool(p_meta["is_cross_shard_pair"]),
+            "is_oversampled_critical_cell": bool(p_meta["is_oversampled_critical_cell"]),
+            "is_from_10_11": bool(p_meta["is_from_10_11"]),
+            "sampling_weight": float(p_meta["sampling_weight"]),
+        }
+        comp_prepped: dict[str, dict[str, Any]] = {}
+        for role_name in ("brighter", "fainter"):
+            cm = p_meta[role_name]
+            extra_nbs = tuple(
+                GaiaNeighbor(
+                    neighbor_id=str(nb["neighbor_id"]),
+                    sep_arcsec=float(nb["sep_arcsec"]),
+                    pa_rad=float(nb["pa_rad"]),
+                    g_mag=float(nb["g_mag"]),
+                    is_synthetic=bool(nb["is_synthetic"]),
+                )
+                for nb in cm["extra_neighbors"]
+            )
+            comp_dict: dict[str, Any] = {
+                "source_id": str(cm["source_id"]),
+                "neighbor_id": str(cm["neighbor_id"]),
+                "ra_deg": float(cm["ra_deg"]),
+                "dec_deg": float(cm["dec_deg"]),
+                "galactic_b_deg": float(cm["galactic_b_deg"]),
+                "ecliptic_lat_deg": float(cm["ecliptic_lat_deg"]),
+                "sep_arcsec": float(cm["sep_arcsec"]),
+                "pa_rad": float(cm["pa_rad"]),
+                "g_mag_star": float(cm["g_mag_star"]),
+                "g_mag_neighbor": float(cm["g_mag_neighbor"]),
+                "f0_ref_e_s": float(cm["f0_ref_e_s"]),
+                "sector_tess_ref": int(cm["sector_tess_ref"]),
+                "extra_neighbors": extra_nbs,
+            }
+            phys_entry[role_name] = comp_dict
+
+            if role_name == "brighter":
+                a0, a1 = int(br_offsets[idx_p]), int(br_offsets[idx_p + 1])
+                sig_e = br_sigma_all[a0:a1].copy()
+                psi_e = br_psi_all[a0:a1].copy()
+                rej_e = br_rej_all[a0:a1].copy()
+                tcb_e = br_tcb_all[a0:a1].copy()
+            else:
+                a0, a1 = int(fa_offsets[idx_p]), int(fa_offsets[idx_p + 1])
+                sig_e = fa_sigma_all[a0:a1].copy()
+                psi_e = fa_psi_all[a0:a1].copy()
+                rej_e = fa_rej_all[a0:a1].copy()
+                tcb_e = fa_tcb_all[a0:a1].copy()
+
+            geom = S0PairGeometry(
+                pair_id=f"{phys_id}_{role_name}",
+                star_id=comp_dict["source_id"],
+                neighbor_id=comp_dict["neighbor_id"],
+                sep_arcsec=comp_dict["sep_arcsec"],
+                pa_rad=comp_dict["pa_rad"],
+                g_mag_star=comp_dict["g_mag_star"],
+                g_mag_neighbor=comp_dict["g_mag_neighbor"],
+                extra_neighbors=extra_nbs,
+                is_synthetic=is_synth,
+            )
+            comp_prepped[role_name] = {
+                "comp": comp_dict,
+                "geom": geom,
+                "g_flux_err": sig_e,
+                "psi_rad": psi_e,
+                "rej_phot": rej_e,
+                "t_tcb_safe": tcb_e,
+                "sec_ref": int(cm["sector_tess_ref"]),
+                "cad_label": str(cm["cad_label"]),
+                "t_exp_d": float(cm["t_exp_d"]),
+                "sec_mid_btjd": float(cm["sec_mid_btjd"]),
+            }
+
+        physical_pairs.append(phys_entry)
+        prepared_pairs.append(
+            {
+                "phys": phys_entry,
+                "brighter": comp_prepped["brighter"],
+                "fainter": comp_prepped["fainter"],
+            }
+        )
+
+    part_records = [
+        PartitionRecord(
+            partition=str(r["partition"]),
+            source_id=str(r["source_id"]),
+            ra_deg=float(r["ra_deg"]),
+            dec_deg=float(r["dec_deg"]),
+            role=str(r["role"]),  # type: ignore[arg-type]
+        )
+        for r in bundle.get("partition_records", [])
+    ]
+
+    return {
+        "physical_pairs": physical_pairs,
+        "prepared_pairs": prepared_pairs,
+        "selection_attrition": dict(bundle["selection_attrition"]),
+        "prefix_10_11_trace": dict(bundle["prefix_10_11_trace"]),
+        "poststratification_weights": {
+            str(k): float(v) for k, v in bundle["poststratification_weights"].items()
+        },
+        "ipw_metadata": dict(bundle["ipw_metadata"]),
+        "sampling_weights": sampling_weights,
+        "pair_strata": [str(s) for s in bundle["pair_strata"]],
+        "io_stats_selection": {
+            "bytes_downloaded": int(bundle["io_stats_selection"]["bytes_downloaded"]),
+            "range_requests": int(bundle["io_stats_selection"]["range_requests"]),
+        },
+        "partition_records": part_records,
+    }
+
+
 def run_sdev_pretest_s0(
     manifest_path: Path | str | PartitionManifest,
     b1_validation_json_path: Path | str,
@@ -3605,10 +4127,20 @@ def run_sdev_pretest_s0(
     constants: C1Constants = C1Constants(),
     is_synthetic: bool = False,
     verbose: bool = True,
+    n_workers: int = 1,
+    checkpoint_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Ejecuta Etapa B2 (Pre-prueba S0 sin flujos) en `S_dev` tras verificar la compuerta B1."""
     if max_physical_pairs < 1:
         raise ValueError("max_physical_pairs debe ser >= 1.")
+    if (
+        isinstance(n_workers, bool)
+        or not isinstance(n_workers, (int, np.integer))
+        or int(n_workers) < 1
+    ):
+        raise ValueError("n_workers debe ser un entero >= 1.")
+    n_workers_int = int(n_workers)
+    t0_run = time.perf_counter()
 
     eff_min_critical_cell_pairs = (
         0
@@ -3628,6 +4160,28 @@ def run_sdev_pretest_s0(
     manifest = load_and_verify_partition_manifest(
         manifest_path,
         expected_sha256=expected_manifest_sha256,
+    )
+    manifest_sha_s0 = manifest.compute_sha256()
+    frozen_rule_sha_s0 = frozen_rule.compute_sha256()
+    run_fingerprint = _compute_s0_run_fingerprint(
+        manifest_sha=manifest_sha_s0,
+        frozen_rule_sha=frozen_rule_sha_s0,
+        max_physical_pairs=int(max_physical_pairs),
+        min_low_b_pairs=int(min_low_b_pairs),
+        min_mid_b_pairs=int(min_mid_b_pairs),
+        min_high_b_pairs=int(min_high_b_pairs),
+        eff_min_critical_cell_pairs=int(eff_min_critical_cell_pairs),
+        m_t0=int(m_t0),
+        m_phase=int(m_phase),
+        n_mc=int(n_mc),
+        n_boot=int(n_boot),
+        seed=int(seed),
+        noise_params=noise_params,
+    )
+    ckpt_run_dir: Path | None = (
+        Path(checkpoint_dir) / f"s0_ckpt_{run_fingerprint[:16]}"
+        if checkpoint_dir is not None
+        else None
     )
 
     if output_pairs_parquet_path is None and not is_synthetic:
@@ -3652,308 +4206,338 @@ def run_sdev_pretest_s0(
     )
 
     try:
-        sdev_filter = _PartitionSiliconFilter(
-            manifest=manifest,
-            partition="S_dev",
-            use_tess_point=use_tess_point,
-            require_tess_point=False,
-        )
-        _log_progress(
-            verbose,
-            "S_dev-init",
-            f"Compuerta B1 verificada; filtro S_dev activo (active_tess_point={sdev_filter.active_tess_point}).",
+        ckpt_a = (
+            _try_load_s0_checkpoint_a(ckpt_run_dir, run_fingerprint=run_fingerprint)
+            if ckpt_run_dir is not None
+            else None
         )
 
-        scan_cache_file = resolved_cache / "commanded_scan_law_index.npz"
-        scan_law_index, _ = load_or_build_scan_law(
-            active_client,
-            cache_path=scan_cache_file,
-            verify_ne=False,
-        )
-        _log_progress(
-            verbose,
-            "ScanLaw",
-            f"ScanLaw cargada para S_dev (N_fov1={scan_law_index.bjd_fov1.size}, "
-            f"dtype={scan_law_index.ra_fov1_deg.dtype}).",
-        )
-
-        max_sep_rad = np.deg2rad(constants.scan_mask_max_sep_arcsec / 3600.0)
-        max_chord = float(2.0 * np.sin(0.5 * max_sep_rad))
-        buffer_arcsec = max(3.0, float(constants.s0_cross_shard_buffer_arcsec))
-        buffer_rad = np.deg2rad(buffer_arcsec / 3600.0)
-        buffer_chord = float(2.0 * np.sin(0.5 * buffer_rad))
-        corridor_pad_deg = (max(buffer_arcsec, constants.scan_mask_max_sep_arcsec) + 0.5) / 3600.0
-
-        # 2. Clasificacion de regiones en 3 estratos |b| y trazabilidad de prefijos 10*/11*
-        sdev_gs_regions = active_client.list_product_regions(GAIA_SOURCE_PREFIX)
-        tok_lens = {
-            len(r.rstrip("/").rsplit("region=", 1)[-1])
-            for r in sdev_gs_regions
-            if r.rstrip("/").rsplit("region=", 1)[-1].isdigit()
-        }
-        is_adaptive_quadtree = len(sdev_gs_regions) > 32 and len(tok_lens) > 1
-
-        (
-            sdev_strata_lt10,
-            sdev_strata_mid,
-            sdev_strata_ge20,
-            prefix_10_11_trace,
-        ) = _partition_sdev_regions_3strata(
-            active_client,
-            GAIA_SOURCE_PREFIX,
-            sdev_filter,
-        )
-        resolved_face_map: dict[str, int] = dict(
-            prefix_10_11_trace.get("resolved_faces_by_token_sample", {})
-        )
-
-        if verbose:
-            _log_progress(
-                True,
-                "Regions",
-                f"S_dev (3 estratos |b|): |b|<10={len(sdev_strata_lt10)}, "
-                f"10<=|b|<20={len(sdev_strata_mid)}, |b|>=20={len(sdev_strata_ge20)}, "
-                f"10*/11* detectadas={prefix_10_11_trace['n_regions_detected']}.",
-            )
-
-        # Estado global de seleccion, attrition y buffer cross-shard
-        selection_attrition: dict[str, Any] = {
-            "n_gaia_source_rows_scanned": 0,
-            "n_in_sdev_corridor_padded": 0,
-            "n_dropped_nonfinite_or_nonpositive_g": 0,
-            "n_dropped_unreliable_g": 0,
-            "n_dropped_phot_g_n_obs_le_0": 0,
-            "n_candidate_pairs_in_sep_and_dg": 0,
-            "n_pairs_dropped_not_on_tess_silicon": 0,
-            "n_pairs_dropped_missing_epoch_photometry": {
-                "total": 0,
-                "missing_brighter": 0,
-                "missing_fainter": 0,
-                "missing_both": 0,
-            },
-            "n_cross_shard_pairs_found": 0,
-            "n_cross_shard_pairs_deduplicated": 0,
-            "n_pairs_retained_base": 0,
-            "n_pairs_retained_oversampled_critical_cell": 0,
-        }
-
-        pop_counts_by_stratum: dict[str, int] = {
-            "abs_b_lt_10": 0,
-            "abs_b_10_to_20": 0,
-            "abs_b_ge_20": 0,
-        }
-        pop_crit_in_high_b = 0
-
-        physical_pairs: list[dict[str, Any]] = []
-        seen_phys_ids: set[str] = set()
-        partition_records_by_sid: dict[str, PartitionRecord] = {}
-        n_low_b_found = 0
-        n_mid_b_found = 0
-        n_high_b_found = 0
-        n_crit_found = 0
-
-        per_shard_pair_cap = (
-            max(25, int(max_physical_pairs) // 10)
-            if (not is_synthetic and len(sdev_gs_regions) >= 2)
-            else int(max_physical_pairs)
-        )
-        low_b_cap = (
-            max(int(min_low_b_pairs), int(max_physical_pairs) // 3)
-            if not is_synthetic
-            else int(max_physical_pairs)
-        )
-        mid_b_cap = (
-            max(int(min_mid_b_pairs), int(max_physical_pairs) // 3)
-            if not is_synthetic
-            else int(max_physical_pairs)
-        )
-        high_b_cap = (
-            max(int(min_high_b_pairs), int(max_physical_pairs) - low_b_cap - mid_b_cap)
-            if not is_synthetic
-            else int(max_physical_pairs)
-        )
-
-        s0_ep_cols = (
-            "source_id",
-            "transit_id",
-            "g_obs_time",
-            "g_flux_error",
-            "g_n_obs",
-            "transit_acq_flags",
-            "transit_proc_flags",
-        )
-
-        # Buffer acumulado de estrellas de frontera para busqueda cross-shard
-        buf_sid: list[np.ndarray] = []
-        buf_ra: list[np.ndarray] = []
-        buf_dec: list[np.ndarray] = []
-        buf_gmag: list[np.ndarray] = []
-        buf_gflux: list[np.ndarray] = []
-        buf_strict_corr: list[np.ndarray] = []
-        buf_xyz: list[np.ndarray] = []
-        buf_gal_b: list[np.ndarray] = []
-        buf_gs_key: list[list[str]] = []
-
-        buf_tree_cache: cKDTree | None = None
-        buf_arrays_cache: dict[str, Any] | None = None
-
-        def _get_buffer_state() -> tuple[cKDTree | None, dict[str, Any] | None]:
-            nonlocal buf_tree_cache, buf_arrays_cache
-            if not buf_sid:
-                return None, None
-            if buf_tree_cache is None or buf_arrays_cache is None:
-                all_xyz = np.vstack(buf_xyz)
-                buf_tree_cache = cKDTree(all_xyz)
-                buf_arrays_cache = {
-                    "sid": np.concatenate(buf_sid),
-                    "ra": np.concatenate(buf_ra),
-                    "dec": np.concatenate(buf_dec),
-                    "gmag": np.concatenate(buf_gmag),
-                    "gflux": np.concatenate(buf_gflux),
-                    "strict_corr": np.concatenate(buf_strict_corr),
-                    "xyz": all_xyz,
-                    "gal_b": np.concatenate(buf_gal_b),
-                    "gs_key": [k for sub in buf_gs_key for k in sub],
+        if ckpt_a is not None:
+            if external_partition_records:
+                validate_partition_disjointness(
+                    [*ckpt_a["partition_records"], *external_partition_records],
+                    guard_radius_arcsec=manifest.guard_radius_arcsec,
+                )
+            physical_pairs = ckpt_a["physical_pairs"]
+            prepared_pairs = ckpt_a["prepared_pairs"]
+            selection_attrition = ckpt_a["selection_attrition"]
+            prefix_10_11_trace = ckpt_a["prefix_10_11_trace"]
+            poststratification_weights = ckpt_a["poststratification_weights"]
+            if stratum_population_weights is not None:
+                raw_post_override = {
+                    str(k): float(v)
+                    for k, v in stratum_population_weights.items()
+                    if float(v) > 0.0
                 }
-            return buf_tree_cache, buf_arrays_cache
-
-        def _process_gaia_source_shard(
-            gs_key: str,
-            *,
-            oversample_critical_only: bool,
-        ) -> None:
-            nonlocal buf_tree_cache, buf_arrays_cache
-            nonlocal n_low_b_found, n_mid_b_found, n_high_b_found, n_crit_found
-            nonlocal pop_crit_in_high_b
-
-            tok_gs = _gs_key_region_token(gs_key)
-            is_10_11_shard = tok_gs.startswith(("10", "11"))
-            if is_10_11_shard:
-                prefix_10_11_trace["n_shards_visited_10_11"] += 1
-
-            gs_names, _ = active_client.inspect_schema_and_xml(gs_key)
-            unrel_col = (
-                "unreliable_g_photometry"
-                if "unreliable_g_photometry" in gs_names
-                else ("unreliable_g" if "unreliable_g" in gs_names else None)
+                post_sum_override = float(sum(raw_post_override.values()))
+                poststratification_weights = {
+                    h: float(v) / post_sum_override
+                    for h, v in sorted(raw_post_override.items())
+                }
+            ipw_metadata = ckpt_a["ipw_metadata"]
+            sampling_weights = ckpt_a["sampling_weights"]
+            pair_strata = ckpt_a["pair_strata"]
+            io_stats_selection = ckpt_a["io_stats_selection"]
+        else:
+            sdev_filter = _PartitionSiliconFilter(
+                manifest=manifest,
+                partition="S_dev",
+                use_tess_point=use_tess_point,
+                require_tess_point=False,
             )
-            opt_gs = ["phot_g_n_obs"] + ([unrel_col] if unrel_col is not None else [])
-            gs_tbl = active_client.read_key_columns(
-                gs_key,
-                ("source_id", "ra", "dec", "phot_g_mean_mag", "phot_g_mean_flux"),
-                optional_columns=opt_gs,
+            _log_progress(
+                verbose,
+                "S_dev-init",
+                f"Compuerta B1 verificada; filtro S_dev activo "
+                f"(active_tess_point={sdev_filter.active_tess_point}) "
+                f"| elapsed={time.perf_counter() - t0_run:.1f}s.",
             )
-            n_rows_shard = int(gs_tbl.num_rows)
-            selection_attrition["n_gaia_source_rows_scanned"] += n_rows_shard
-            if n_rows_shard == 0:
+
+            scan_cache_file = resolved_cache / "commanded_scan_law_index.npz"
+            scan_law_index, _ = load_or_build_scan_law(
+                active_client,
+                cache_path=scan_cache_file,
+                verify_ne=False,
+            )
+            _log_progress(
+                verbose,
+                "ScanLaw",
+                f"ScanLaw cargada para S_dev (N_fov1={scan_law_index.bjd_fov1.size}, "
+                f"dtype={scan_law_index.ra_fov1_deg.dtype}) "
+                f"| elapsed={time.perf_counter() - t0_run:.1f}s.",
+            )
+
+            max_sep_rad = np.deg2rad(constants.scan_mask_max_sep_arcsec / 3600.0)
+            max_chord = float(2.0 * np.sin(0.5 * max_sep_rad))
+            buffer_arcsec = max(3.0, float(constants.s0_cross_shard_buffer_arcsec))
+            buffer_rad = np.deg2rad(buffer_arcsec / 3600.0)
+            buffer_chord = float(2.0 * np.sin(0.5 * buffer_rad))
+            corridor_pad_deg = (
+                max(buffer_arcsec, constants.scan_mask_max_sep_arcsec) + 0.5
+            ) / 3600.0
+
+            # 2. Clasificacion de regiones en 3 estratos |b| y trazabilidad de prefijos 10*/11*
+            sdev_gs_regions = active_client.list_product_regions(GAIA_SOURCE_PREFIX)
+            tok_lens = {
+                len(r.rstrip("/").rsplit("region=", 1)[-1])
+                for r in sdev_gs_regions
+                if r.rstrip("/").rsplit("region=", 1)[-1].isdigit()
+            }
+            is_adaptive_quadtree = len(sdev_gs_regions) > 32 and len(tok_lens) > 1
+
+            (
+                sdev_strata_lt10,
+                sdev_strata_mid,
+                sdev_strata_ge20,
+                prefix_10_11_trace,
+            ) = _partition_sdev_regions_3strata(
+                active_client,
+                GAIA_SOURCE_PREFIX,
+                sdev_filter,
+            )
+            resolved_face_map: dict[str, int] = dict(
+                prefix_10_11_trace.get("resolved_faces_by_token_sample", {})
+            )
+
+            if verbose:
+                _log_progress(
+                    True,
+                    "Regions",
+                    f"S_dev (3 estratos |b|): |b|<10={len(sdev_strata_lt10)}, "
+                    f"10<=|b|<20={len(sdev_strata_mid)}, |b|>=20={len(sdev_strata_ge20)}, "
+                    f"10*/11* detectadas={prefix_10_11_trace['n_regions_detected']} "
+                    f"| elapsed={time.perf_counter() - t0_run:.1f}s.",
+                )
+
+            # Estado global de seleccion, attrition y buffer cross-shard
+            selection_attrition = {
+                "n_gaia_source_rows_scanned": 0,
+                "n_in_sdev_corridor_padded": 0,
+                "n_dropped_nonfinite_or_nonpositive_g": 0,
+                "n_dropped_unreliable_g": 0,
+                "n_dropped_phot_g_n_obs_le_0": 0,
+                "n_candidate_pairs_in_sep_and_dg": 0,
+                "n_pairs_dropped_not_on_tess_silicon": 0,
+                "n_pairs_dropped_missing_epoch_photometry": {
+                    "total": 0,
+                    "missing_brighter": 0,
+                    "missing_fainter": 0,
+                    "missing_both": 0,
+                },
+                "n_cross_shard_pairs_found": 0,
+                "n_cross_shard_pairs_deduplicated": 0,
+                "n_pairs_retained_base": 0,
+                "n_pairs_retained_oversampled_critical_cell": 0,
+            }
+
+            pop_counts_by_stratum: dict[str, int] = {
+                "abs_b_lt_10": 0,
+                "abs_b_10_to_20": 0,
+                "abs_b_ge_20": 0,
+            }
+            pop_crit_in_high_b = 0
+
+            physical_pairs = []
+            seen_phys_ids: set[str] = set()
+            partition_records_by_sid: dict[str, PartitionRecord] = {}
+            n_low_b_found = 0
+            n_mid_b_found = 0
+            n_high_b_found = 0
+            n_crit_found = 0
+            n_shards_visited = 0
+
+            per_shard_pair_cap = (
+                max(25, int(max_physical_pairs) // 10)
+                if (not is_synthetic and len(sdev_gs_regions) >= 2)
+                else int(max_physical_pairs)
+            )
+            low_b_cap = (
+                max(int(min_low_b_pairs), int(max_physical_pairs) // 3)
+                if not is_synthetic
+                else int(max_physical_pairs)
+            )
+            mid_b_cap = (
+                max(int(min_mid_b_pairs), int(max_physical_pairs) // 3)
+                if not is_synthetic
+                else int(max_physical_pairs)
+            )
+            high_b_cap = (
+                max(int(min_high_b_pairs), int(max_physical_pairs) - low_b_cap - mid_b_cap)
+                if not is_synthetic
+                else int(max_physical_pairs)
+            )
+
+            s0_ep_cols = (
+                "source_id",
+                "transit_id",
+                "g_obs_time",
+                "g_flux_error",
+                "g_n_obs",
+                "transit_acq_flags",
+                "transit_proc_flags",
+            )
+
+            # Buffer acumulado de estrellas de frontera para busqueda cross-shard
+            buf_sid: list[np.ndarray] = []
+            buf_ra: list[np.ndarray] = []
+            buf_dec: list[np.ndarray] = []
+            buf_gmag: list[np.ndarray] = []
+            buf_gflux: list[np.ndarray] = []
+            buf_strict_corr: list[np.ndarray] = []
+            buf_xyz: list[np.ndarray] = []
+            buf_gal_b: list[np.ndarray] = []
+            buf_gs_key: list[list[str]] = []
+
+            buf_tree_cache: cKDTree | None = None
+            buf_arrays_cache: dict[str, Any] | None = None
+
+            def _get_buffer_state() -> tuple[cKDTree | None, dict[str, Any] | None]:
+                nonlocal buf_tree_cache, buf_arrays_cache
+                if not buf_sid:
+                    return None, None
+                if buf_tree_cache is None or buf_arrays_cache is None:
+                    all_xyz = np.vstack(buf_xyz)
+                    buf_tree_cache = cKDTree(all_xyz)
+                    buf_arrays_cache = {
+                        "sid": np.concatenate(buf_sid),
+                        "ra": np.concatenate(buf_ra),
+                        "dec": np.concatenate(buf_dec),
+                        "gmag": np.concatenate(buf_gmag),
+                        "gflux": np.concatenate(buf_gflux),
+                        "strict_corr": np.concatenate(buf_strict_corr),
+                        "xyz": all_xyz,
+                        "gal_b": np.concatenate(buf_gal_b),
+                        "gs_key": [k for sub in buf_gs_key for k in sub],
+                    }
+                return buf_tree_cache, buf_arrays_cache
+
+            def _maybe_log_shard_progress(
+                oversample_critical_only: bool,
+                pairs_added: int,
+            ) -> None:
+                if pairs_added <= 0 and (n_shards_visited % 5 != 0):
+                    return
+                mb_down = float(active_client.total_bytes_downloaded) / (1024.0 * 1024.0)
+                phase_lbl = "S0-oversample" if oversample_critical_only else "S0-select"
+                _log_progress(
+                    verbose,
+                    phase_lbl,
+                    f"shards={n_shards_visited} (+{pairs_added}) | pairs={len(physical_pairs)} "
+                    f"| low/mid/high/crit={n_low_b_found}/{n_mid_b_found}/{n_high_b_found}/{n_crit_found} "
+                    f"| downloaded={mb_down:.2f} MB "
+                    f"| elapsed={time.perf_counter() - t0_run:.1f}s",
+                )
+
+            def _process_gaia_source_shard(
+                gs_key: str,
+                *,
+                oversample_critical_only: bool,
+            ) -> None:
+                nonlocal buf_tree_cache, buf_arrays_cache
+                nonlocal n_low_b_found, n_mid_b_found, n_high_b_found, n_crit_found
+                nonlocal pop_crit_in_high_b, n_shards_visited
+
+                n_shards_visited += 1
+                pairs_before_shard = len(physical_pairs)
+
+                tok_gs = _gs_key_region_token(gs_key)
+                is_10_11_shard = tok_gs.startswith(("10", "11"))
+                if is_10_11_shard:
+                    prefix_10_11_trace["n_shards_visited_10_11"] += 1
+
+                gs_names, _ = active_client.inspect_schema_and_xml(gs_key)
+                unrel_col = (
+                    "unreliable_g_photometry"
+                    if "unreliable_g_photometry" in gs_names
+                    else ("unreliable_g" if "unreliable_g" in gs_names else None)
+                )
+                opt_gs = ["phot_g_n_obs"] + ([unrel_col] if unrel_col is not None else [])
+                gs_tbl = active_client.read_key_columns(
+                    gs_key,
+                    ("source_id", "ra", "dec", "phot_g_mean_mag", "phot_g_mean_flux"),
+                    optional_columns=opt_gs,
+                )
+                n_rows_shard = int(gs_tbl.num_rows)
+                selection_attrition["n_gaia_source_rows_scanned"] += n_rows_shard
+                if n_rows_shard == 0:
+                    del gs_tbl
+                    _maybe_log_shard_progress(oversample_critical_only, 0)
+                    return
+
+                raw_sid = gs_tbl["source_id"].to_numpy(zero_copy_only=False)
+                ra_all = _to_f64_clean(gs_tbl["ra"])
+                dec_all = _to_f64_clean(gs_tbl["dec"])
+                gmag_all = _to_f64_clean(gs_tbl["phot_g_mean_mag"])
+                gflux_all = _to_f64_clean(gs_tbl["phot_g_mean_flux"])
+                unrel_all = (
+                    _to_bool_clean(gs_tbl[unrel_col])
+                    if (unrel_col is not None and unrel_col in gs_tbl.column_names)
+                    else np.zeros(n_rows_shard, dtype=bool)
+                )
+                gnobs_all = (
+                    _to_f64_clean(gs_tbl["phot_g_n_obs"])
+                    if "phot_g_n_obs" in gs_tbl.column_names
+                    else np.full(n_rows_shard, 20.0, dtype=np.float64)
+                )
                 del gs_tbl
-                return
 
-            raw_sid = gs_tbl["source_id"].to_numpy(zero_copy_only=False)
-            ra_all = _to_f64_clean(gs_tbl["ra"])
-            dec_all = _to_f64_clean(gs_tbl["dec"])
-            gmag_all = _to_f64_clean(gs_tbl["phot_g_mean_mag"])
-            gflux_all = _to_f64_clean(gs_tbl["phot_g_mean_flux"])
-            unrel_all = (
-                _to_bool_clean(gs_tbl[unrel_col])
-                if (unrel_col is not None and unrel_col in gs_tbl.column_names)
-                else np.zeros(n_rows_shard, dtype=bool)
-            )
-            gnobs_all = (
-                _to_f64_clean(gs_tbl["phot_g_n_obs"])
-                if "phot_g_n_obs" in gs_tbl.column_names
-                else np.full(n_rows_shard, 20.0, dtype=np.float64)
-            )
-            del gs_tbl
-
-            padded_corr = sdev_filter.corridor_mask(
-                ra_all, dec_all, padding_deg=corridor_pad_deg
-            )
-            selection_attrition["n_in_sdev_corridor_padded"] += int(np.sum(padded_corr))
-
-            finite_pos_g = (
-                np.isfinite(gmag_all) & np.isfinite(gflux_all) & (gflux_all > 0.0)
-            )
-            m_after_pad = padded_corr
-            selection_attrition["n_dropped_nonfinite_or_nonpositive_g"] += int(
-                np.sum(m_after_pad & (~finite_pos_g))
-            )
-            m_after_g = m_after_pad & finite_pos_g
-            selection_attrition["n_dropped_unreliable_g"] += int(
-                np.sum(m_after_g & unrel_all)
-            )
-            m_after_unrel = m_after_g & (~unrel_all)
-            nobs_ok = np.isfinite(gnobs_all) & (gnobs_all > 0.0)
-            selection_attrition["n_dropped_phot_g_n_obs_le_0"] += int(
-                np.sum(m_after_unrel & (~nobs_ok))
-            )
-            valid_cat = m_after_unrel & nobs_ok
-            n_valid = int(np.sum(valid_cat))
-            if n_valid == 0:
-                return
-
-            sid_v = raw_sid[valid_cat]
-            ra_v = ra_all[valid_cat]
-            dec_v = dec_all[valid_cat]
-            gmag_v = gmag_all[valid_cat]
-            gflux_v = gflux_all[valid_cat]
-            strict_corr_v = sdev_filter.corridor_mask(ra_v, dec_v, padding_deg=0.0)
-            xyz_v = _unit_vectors_3d(ra_v, dec_v)
-            gal_b_pre = icrs_to_galactic_lat_deg(ra_v, dec_v)
-            tree = cKDTree(xyz_v)
-
-            # Candidatos intra-shard y cross-shard en formato unificado:
-            # (is_cross, idx_a, idx_b, sep_ab)
-            # donde idx_a es siempre en shard actual; si is_cross=False idx_b es en shard actual,
-            # si is_cross=True idx_b es en buf_arrays_cache.
-            pre_pairs: list[tuple[bool, int, int, float]] = []
-
-            if n_valid >= 2 and int(np.sum(strict_corr_v)) >= 2:
-                cand_intra = tree.query_pairs(
-                    r=max_chord * (1.0 + 1e-6), output_type="ndarray"
+                padded_corr = sdev_filter.corridor_mask(
+                    ra_all, dec_all, padding_deg=corridor_pad_deg
                 )
-                for i_a, i_b in cand_intra.tolist():
-                    if not (strict_corr_v[i_a] and strict_corr_v[i_b]):
-                        continue
-                    if (
-                        abs(float(gmag_v[i_a]) - float(gmag_v[i_b]))
-                        > constants.scan_mask_neighbor_delta_g_max
-                    ):
-                        continue
-                    sep_ab_arr, _ = compute_pair_sep_and_pa_rad(
-                        ra_v[i_a], dec_v[i_a], ra_v[i_b], dec_v[i_b]
+                selection_attrition["n_in_sdev_corridor_padded"] += int(np.sum(padded_corr))
+
+                finite_pos_g = (
+                    np.isfinite(gmag_all) & np.isfinite(gflux_all) & (gflux_all > 0.0)
+                )
+                m_after_pad = padded_corr
+                selection_attrition["n_dropped_nonfinite_or_nonpositive_g"] += int(
+                    np.sum(m_after_pad & (~finite_pos_g))
+                )
+                m_after_g = m_after_pad & finite_pos_g
+                selection_attrition["n_dropped_unreliable_g"] += int(
+                    np.sum(m_after_g & unrel_all)
+                )
+                m_after_unrel = m_after_g & (~unrel_all)
+                nobs_ok = np.isfinite(gnobs_all) & (gnobs_all > 0.0)
+                selection_attrition["n_dropped_phot_g_n_obs_le_0"] += int(
+                    np.sum(m_after_unrel & (~nobs_ok))
+                )
+                valid_cat = m_after_unrel & nobs_ok
+                n_valid = int(np.sum(valid_cat))
+                if n_valid == 0:
+                    _maybe_log_shard_progress(oversample_critical_only, 0)
+                    return
+
+                sid_v = raw_sid[valid_cat]
+                ra_v = ra_all[valid_cat]
+                dec_v = dec_all[valid_cat]
+                gmag_v = gmag_all[valid_cat]
+                gflux_v = gflux_all[valid_cat]
+                strict_corr_v = sdev_filter.corridor_mask(ra_v, dec_v, padding_deg=0.0)
+                xyz_v = _unit_vectors_3d(ra_v, dec_v)
+                gal_b_pre = icrs_to_galactic_lat_deg(ra_v, dec_v)
+                tree = cKDTree(xyz_v)
+
+                # Candidatos intra-shard y cross-shard en formato unificado:
+                # (is_cross, idx_a, idx_b, sep_ab)
+                # donde idx_a es siempre en shard actual; si is_cross=False idx_b es en shard actual,
+                # si is_cross=True idx_b es en buf_arrays_cache.
+                pre_pairs: list[tuple[bool, int, int, float]] = []
+
+                if n_valid >= 2 and int(np.sum(strict_corr_v)) >= 2:
+                    cand_intra = tree.query_pairs(
+                        r=max_chord * (1.0 + 1e-6), output_type="ndarray"
                     )
-                    sep_ab = float(sep_ab_arr)
-                    if (
-                        constants.gaia_min_sep_arcsec
-                        <= sep_ab
-                        <= constants.scan_mask_max_sep_arcsec
-                    ):
-                        pre_pairs.append((False, int(i_a), int(i_b), sep_ab))
-
-            buf_tree, buf_arrs = _get_buffer_state()
-            if buf_tree is not None and buf_arrs is not None:
-                cross_matches = tree.query_ball_tree(
-                    buf_tree, r=buffer_chord * (1.0 + 1e-6)
-                )
-                for i_curr, j_list in enumerate(cross_matches):
-                    if not j_list or not strict_corr_v[i_curr]:
-                        continue
-                    for j_buf in j_list:
-                        if not buf_arrs["strict_corr"][j_buf]:
-                            continue
-                        if str(sid_v[i_curr].item()) == str(buf_arrs["sid"][j_buf].item()):
+                    for i_a, i_b in cand_intra.tolist():
+                        if not (strict_corr_v[i_a] and strict_corr_v[i_b]):
                             continue
                         if (
-                            abs(float(gmag_v[i_curr]) - float(buf_arrs["gmag"][j_buf]))
+                            abs(float(gmag_v[i_a]) - float(gmag_v[i_b]))
                             > constants.scan_mask_neighbor_delta_g_max
                         ):
                             continue
                         sep_ab_arr, _ = compute_pair_sep_and_pa_rad(
-                            ra_v[i_curr],
-                            dec_v[i_curr],
-                            buf_arrs["ra"][j_buf],
-                            buf_arrs["dec"][j_buf],
+                            ra_v[i_a], dec_v[i_a], ra_v[i_b], dec_v[i_b]
                         )
                         sep_ab = float(sep_ab_arr)
                         if (
@@ -3961,218 +4545,235 @@ def run_sdev_pretest_s0(
                             <= sep_ab
                             <= constants.scan_mask_max_sep_arcsec
                         ):
-                            pre_pairs.append((True, int(i_curr), int(j_buf), sep_ab))
+                            pre_pairs.append((False, int(i_a), int(i_b), sep_ab))
 
-            selection_attrition["n_candidate_pairs_in_sep_and_dg"] += len(pre_pairs)
-
-            shard_phys_entries: list[dict[str, Any]] = []
-            sids_by_gs_key: dict[str, list[Any]] = {}
-
-            if pre_pairs:
-                tp_checked = np.zeros(n_valid, dtype=bool)
-                in_sdev_v = np.zeros(n_valid, dtype=bool)
-                sec_ref_v = np.zeros(n_valid, dtype=np.int64)
-
-                n_buf = int(buf_arrs["ra"].size) if buf_arrs is not None else 0
-                buf_tp_checked = np.zeros(n_buf, dtype=bool)
-                buf_in_sdev = np.zeros(n_buf, dtype=bool)
-                buf_sec_ref = np.zeros(n_buf, dtype=np.int64)
-
-                def _ensure_tp_curr(indices: Sequence[int]) -> None:
-                    todo = sorted({int(i) for i in indices if not tp_checked[int(i)]})
-                    if not todo:
-                        return
-                    todo_arr = np.asarray(todo, dtype=np.int64)
-                    in_sub, sec_sub = sdev_filter.filter_points(
-                        ra_v[todo_arr], dec_v[todo_arr]
+                buf_tree, buf_arrs = _get_buffer_state()
+                if buf_tree is not None and buf_arrs is not None:
+                    cross_matches = tree.query_ball_tree(
+                        buf_tree, r=buffer_chord * (1.0 + 1e-6)
                     )
-                    in_sdev_v[todo_arr] = in_sub
-                    sec_ref_v[todo_arr] = sec_sub
-                    tp_checked[todo_arr] = True
+                    for i_curr, j_list in enumerate(cross_matches):
+                        if not j_list or not strict_corr_v[i_curr]:
+                            continue
+                        for j_buf in j_list:
+                            if not buf_arrs["strict_corr"][j_buf]:
+                                continue
+                            if str(sid_v[i_curr].item()) == str(buf_arrs["sid"][j_buf].item()):
+                                continue
+                            if (
+                                abs(float(gmag_v[i_curr]) - float(buf_arrs["gmag"][j_buf]))
+                                > constants.scan_mask_neighbor_delta_g_max
+                            ):
+                                continue
+                            sep_ab_arr, _ = compute_pair_sep_and_pa_rad(
+                                ra_v[i_curr],
+                                dec_v[i_curr],
+                                buf_arrs["ra"][j_buf],
+                                buf_arrs["dec"][j_buf],
+                            )
+                            sep_ab = float(sep_ab_arr)
+                            if (
+                                constants.gaia_min_sep_arcsec
+                                <= sep_ab
+                                <= constants.scan_mask_max_sep_arcsec
+                            ):
+                                pre_pairs.append((True, int(i_curr), int(j_buf), sep_ab))
 
-                def _ensure_tp_buf(indices: Sequence[int]) -> None:
-                    if buf_arrs is None:
-                        return
-                    todo = sorted({int(j) for j in indices if not buf_tp_checked[int(j)]})
-                    if not todo:
-                        return
-                    todo_arr = np.asarray(todo, dtype=np.int64)
-                    in_sub, sec_sub = sdev_filter.filter_points(
-                        buf_arrs["ra"][todo_arr], buf_arrs["dec"][todo_arr]
-                    )
-                    buf_in_sdev[todo_arr] = in_sub
-                    buf_sec_ref[todo_arr] = sec_sub
-                    buf_tp_checked[todo_arr] = True
+                selection_attrition["n_candidate_pairs_in_sep_and_dg"] += len(pre_pairs)
 
-                shard_low_added = 0
-                shard_mid_added = 0
-                shard_high_added = 0
-                shard_crit_added = 0
-                tp_pair_batch = max(per_shard_pair_cap * 3, 64)
+                # Poda temprana en sobremuestreo de celda critica ANTES de tess-point
+                if oversample_critical_only and pre_pairs:
+                    pruned_pre_pairs: list[tuple[bool, int, int, float]] = []
+                    for is_cross, i_a, i_b, sep_ab in pre_pairs:
+                        if sep_ab >= 1.20:
+                            continue
+                        gmag_a = float(gmag_v[i_a])
+                        sid_a_s = str(sid_v[i_a].item())
+                        if is_cross:
+                            assert buf_arrs is not None
+                            gmag_b = float(buf_arrs["gmag"][i_b])
+                            sid_b_s = str(buf_arrs["sid"][i_b].item())
+                            gal_b_b = float(buf_arrs["gal_b"][i_b])
+                        else:
+                            gmag_b = float(gmag_v[i_b])
+                            sid_b_s = str(sid_v[i_b].item())
+                            gal_b_b = float(gal_b_pre[i_b])
+                        br_gal_b = (
+                            float(gal_b_pre[i_a])
+                            if (gmag_a, sid_a_s) <= (gmag_b, sid_b_s)
+                            else gal_b_b
+                        )
+                        if abs(br_gal_b) < 20.0:
+                            continue
+                        pruned_pre_pairs.append((is_cross, i_a, i_b, sep_ab))
+                    pre_pairs = pruned_pre_pairs
 
-                for b_start in range(0, len(pre_pairs), tp_pair_batch):
-                    if (not oversample_critical_only) and len(shard_phys_entries) >= per_shard_pair_cap:
-                        break
-                    batch_pairs = pre_pairs[b_start : b_start + tp_pair_batch]
-                    curr_idxs = [
-                        i_a for _, i_a, _, _ in batch_pairs
-                    ] + [
-                        i_b for is_c, _, i_b, _ in batch_pairs if not is_c
-                    ]
-                    buf_idxs = [i_b for is_c, _, i_b, _ in batch_pairs if is_c]
-                    _ensure_tp_curr(curr_idxs)
-                    if buf_idxs:
-                        _ensure_tp_buf(buf_idxs)
+                shard_phys_entries: list[dict[str, Any]] = []
+                sids_by_gs_key: dict[str, list[Any]] = {}
 
-                    for is_cross, i_a, i_b, sep_ab in batch_pairs:
+                if pre_pairs:
+                    tp_checked = np.zeros(n_valid, dtype=bool)
+                    in_sdev_v = np.zeros(n_valid, dtype=bool)
+                    sec_ref_v = np.zeros(n_valid, dtype=np.int64)
+
+                    n_buf = int(buf_arrs["ra"].size) if buf_arrs is not None else 0
+                    buf_tp_checked = np.zeros(n_buf, dtype=bool)
+                    buf_in_sdev = np.zeros(n_buf, dtype=bool)
+                    buf_sec_ref = np.zeros(n_buf, dtype=np.int64)
+
+                    def _ensure_tp_curr(indices: Sequence[int]) -> None:
+                        todo = sorted({int(i) for i in indices if not tp_checked[int(i)]})
+                        if not todo:
+                            return
+                        todo_arr = np.asarray(todo, dtype=np.int64)
+                        in_sub, sec_sub = sdev_filter.filter_points(
+                            ra_v[todo_arr], dec_v[todo_arr]
+                        )
+                        in_sdev_v[todo_arr] = in_sub
+                        sec_ref_v[todo_arr] = sec_sub
+                        tp_checked[todo_arr] = True
+
+                    def _ensure_tp_buf(indices: Sequence[int]) -> None:
+                        if buf_arrs is None:
+                            return
+                        todo = sorted({int(j) for j in indices if not buf_tp_checked[int(j)]})
+                        if not todo:
+                            return
+                        todo_arr = np.asarray(todo, dtype=np.int64)
+                        in_sub, sec_sub = sdev_filter.filter_points(
+                            buf_arrs["ra"][todo_arr], buf_arrs["dec"][todo_arr]
+                        )
+                        buf_in_sdev[todo_arr] = in_sub
+                        buf_sec_ref[todo_arr] = sec_sub
+                        buf_tp_checked[todo_arr] = True
+
+                    shard_low_added = 0
+                    shard_mid_added = 0
+                    shard_high_added = 0
+                    shard_crit_added = 0
+                    tp_pair_batch = max(per_shard_pair_cap * 3, 64)
+
+                    for b_start in range(0, len(pre_pairs), tp_pair_batch):
                         if (not oversample_critical_only) and len(shard_phys_entries) >= per_shard_pair_cap:
                             break
+                        batch_pairs = pre_pairs[b_start : b_start + tp_pair_batch]
+                        curr_idxs = [
+                            i_a for _, i_a, _, _ in batch_pairs
+                        ] + [
+                            i_b for is_c, _, i_b, _ in batch_pairs if not is_c
+                        ]
+                        buf_idxs = [i_b for is_c, _, i_b, _ in batch_pairs if is_c]
+                        _ensure_tp_curr(curr_idxs)
+                        if buf_idxs:
+                            _ensure_tp_buf(buf_idxs)
 
-                        on_silicon = (
-                            bool(in_sdev_v[i_a] and buf_in_sdev[i_b])
-                            if is_cross
-                            else bool(in_sdev_v[i_a] and in_sdev_v[i_b])
-                        )
-                        if not on_silicon:
-                            selection_attrition["n_pairs_dropped_not_on_tess_silicon"] += 1
-                            continue
+                        for is_cross, i_a, i_b, sep_ab in batch_pairs:
+                            if (not oversample_critical_only) and len(shard_phys_entries) >= per_shard_pair_cap:
+                                break
 
-                        def _star_dict(from_buf: bool, idx: int) -> dict[str, Any]:
-                            if from_buf:
-                                assert buf_arrs is not None
-                                return {
-                                    "raw_sid": buf_arrs["sid"][idx].item(),
-                                    "sid_str": str(buf_arrs["sid"][idx].item()),
-                                    "ra": float(buf_arrs["ra"][idx]),
-                                    "dec": float(buf_arrs["dec"][idx]),
-                                    "gmag": float(buf_arrs["gmag"][idx]),
-                                    "gflux": float(buf_arrs["gflux"][idx]),
-                                    "gal_b": float(buf_arrs["gal_b"][idx]),
-                                    "sec_ref": int(buf_sec_ref[idx]),
-                                    "xyz": buf_arrs["xyz"][idx],
-                                    "gs_key": buf_arrs["gs_key"][idx],
-                                }
-                            return {
-                                "raw_sid": sid_v[idx].item(),
-                                "sid_str": str(sid_v[idx].item()),
-                                "ra": float(ra_v[idx]),
-                                "dec": float(dec_v[idx]),
-                                "gmag": float(gmag_v[idx]),
-                                "gflux": float(gflux_v[idx]),
-                                "gal_b": float(gal_b_pre[idx]),
-                                "sec_ref": int(sec_ref_v[idx]),
-                                "xyz": xyz_v[idx],
-                                "gs_key": gs_key,
-                            }
-
-                        st_a = _star_dict(False, i_a)
-                        st_b = _star_dict(is_cross, i_b)
-                        if (st_a["gmag"], st_a["sid_str"]) <= (st_b["gmag"], st_b["sid_str"]):
-                            st_br, st_fa = st_a, st_b
-                        else:
-                            st_br, st_fa = st_b, st_a
-
-                        phys_id = f"GDR4_S0_{st_br['sid_str']}_{st_fa['sid_str']}"
-                        if phys_id in seen_phys_ids:
-                            if is_cross:
-                                selection_attrition["n_cross_shard_pairs_deduplicated"] += 1
-                            continue
-
-                        b_pair = float(st_br["gal_b"])
-                        b_stratum = _galactic_b_stratum(b_pair)
-                        is_crit = _is_critical_cell_pair(sep_ab, b_pair)
-
-                        if not oversample_critical_only:
-                            pop_counts_by_stratum[b_stratum] += 1
-                            if is_crit:
-                                pop_crit_in_high_b += 1
-
-                        if oversample_critical_only:
-                            if not is_crit:
-                                continue
-                            if (n_crit_found + shard_crit_added) >= eff_min_critical_cell_pairs:
-                                continue
-                        else:
-                            if not is_synthetic:
-                                if b_stratum == "abs_b_lt_10" and (n_low_b_found + shard_low_added) >= low_b_cap:
-                                    continue
-                                if b_stratum == "abs_b_10_to_20" and (n_mid_b_found + shard_mid_added) >= mid_b_cap:
-                                    continue
-                                if b_stratum == "abs_b_ge_20" and (n_high_b_found + shard_high_added) >= high_b_cap:
-                                    continue
-                            if len(physical_pairs) + len(shard_phys_entries) >= int(max_physical_pairs):
-                                need_low = (not is_synthetic) and ((n_low_b_found + shard_low_added) < int(min_low_b_pairs))
-                                need_mid = (not is_synthetic) and ((n_mid_b_found + shard_mid_added) < int(min_mid_b_pairs))
-                                need_high = (not is_synthetic) and ((n_high_b_found + shard_high_added) < int(min_high_b_pairs))
-                                if not (
-                                    (need_low and b_stratum == "abs_b_lt_10")
-                                    or (need_mid and b_stratum == "abs_b_10_to_20")
-                                    or (need_high and b_stratum == "abs_b_ge_20")
-                                ):
-                                    continue
-
-                        def _build_extra_nbs_for(
-                            st_self: dict[str, Any], st_partner: dict[str, Any]
-                        ) -> tuple[GaiaNeighbor, ...]:
-                            extras: list[GaiaNeighbor] = []
-                            seen_nb_ids: set[str] = {st_self["sid_str"], st_partner["sid_str"]}
-
-                            ball_curr = tree.query_ball_point(
-                                st_self["xyz"], r=max_chord * (1.0 + 1e-6)
+                            on_silicon = (
+                                bool(in_sdev_v[i_a] and buf_in_sdev[i_b])
+                                if is_cross
+                                else bool(in_sdev_v[i_a] and in_sdev_v[i_b])
                             )
-                            _ensure_tp_curr(ball_curr)
-                            for idx_m in ball_curr:
-                                m_str = str(sid_v[idx_m].item())
-                                if m_str in seen_nb_ids:
-                                    continue
-                                sep_m_arr, pa_m_arr = compute_pair_sep_and_pa_rad(
-                                    st_self["ra"], st_self["dec"], ra_v[idx_m], dec_v[idx_m]
-                                )
-                                sep_m = float(sep_m_arr)
-                                if sep_m < constants.scan_mask_max_sep_arcsec and (
-                                    float(gmag_v[idx_m])
-                                    <= float(st_self["gmag"]) + constants.scan_mask_neighbor_delta_g_max
-                                ):
-                                    seen_nb_ids.add(m_str)
-                                    extras.append(
-                                        GaiaNeighbor(
-                                            neighbor_id=m_str,
-                                            sep_arcsec=sep_m,
-                                            pa_rad=float(pa_m_arr),
-                                            g_mag=float(gmag_v[idx_m]),
-                                            is_synthetic=bool(is_synthetic),
-                                        )
-                                    )
-                                    if in_sdev_v[idx_m]:
-                                        partition_records_by_sid.setdefault(
-                                            m_str,
-                                            PartitionRecord(
-                                                partition="S_dev",
-                                                source_id=m_str,
-                                                ra_deg=float(ra_v[idx_m]),
-                                                dec_deg=float(dec_v[idx_m]),
-                                                role="k_neighbor",
-                                            ),
-                                        )
+                            if not on_silicon:
+                                selection_attrition["n_pairs_dropped_not_on_tess_silicon"] += 1
+                                continue
 
-                            if buf_tree is not None and buf_arrs is not None:
-                                ball_buf = buf_tree.query_ball_point(
+                            def _star_dict(from_buf: bool, idx: int) -> dict[str, Any]:
+                                if from_buf:
+                                    assert buf_arrs is not None
+                                    return {
+                                        "raw_sid": buf_arrs["sid"][idx].item(),
+                                        "sid_str": str(buf_arrs["sid"][idx].item()),
+                                        "ra": float(buf_arrs["ra"][idx]),
+                                        "dec": float(buf_arrs["dec"][idx]),
+                                        "gmag": float(buf_arrs["gmag"][idx]),
+                                        "gflux": float(buf_arrs["gflux"][idx]),
+                                        "gal_b": float(buf_arrs["gal_b"][idx]),
+                                        "sec_ref": int(buf_sec_ref[idx]),
+                                        "xyz": buf_arrs["xyz"][idx],
+                                        "gs_key": buf_arrs["gs_key"][idx],
+                                    }
+                                return {
+                                    "raw_sid": sid_v[idx].item(),
+                                    "sid_str": str(sid_v[idx].item()),
+                                    "ra": float(ra_v[idx]),
+                                    "dec": float(dec_v[idx]),
+                                    "gmag": float(gmag_v[idx]),
+                                    "gflux": float(gflux_v[idx]),
+                                    "gal_b": float(gal_b_pre[idx]),
+                                    "sec_ref": int(sec_ref_v[idx]),
+                                    "xyz": xyz_v[idx],
+                                    "gs_key": gs_key,
+                                }
+
+                            st_a = _star_dict(False, i_a)
+                            st_b = _star_dict(is_cross, i_b)
+                            if (st_a["gmag"], st_a["sid_str"]) <= (st_b["gmag"], st_b["sid_str"]):
+                                st_br, st_fa = st_a, st_b
+                            else:
+                                st_br, st_fa = st_b, st_a
+
+                            phys_id = f"GDR4_S0_{st_br['sid_str']}_{st_fa['sid_str']}"
+                            if phys_id in seen_phys_ids:
+                                if is_cross:
+                                    selection_attrition["n_cross_shard_pairs_deduplicated"] += 1
+                                continue
+
+                            b_pair = float(st_br["gal_b"])
+                            b_stratum = _galactic_b_stratum(b_pair)
+                            is_crit = _is_critical_cell_pair(sep_ab, b_pair)
+
+                            if not oversample_critical_only:
+                                pop_counts_by_stratum[b_stratum] += 1
+                                if is_crit:
+                                    pop_crit_in_high_b += 1
+
+                            if oversample_critical_only:
+                                if not is_crit:
+                                    continue
+                                if (n_crit_found + shard_crit_added) >= eff_min_critical_cell_pairs:
+                                    continue
+                            else:
+                                if not is_synthetic:
+                                    if b_stratum == "abs_b_lt_10" and (n_low_b_found + shard_low_added) >= low_b_cap:
+                                        continue
+                                    if b_stratum == "abs_b_10_to_20" and (n_mid_b_found + shard_mid_added) >= mid_b_cap:
+                                        continue
+                                    if b_stratum == "abs_b_ge_20" and (n_high_b_found + shard_high_added) >= high_b_cap:
+                                        continue
+                                if len(physical_pairs) + len(shard_phys_entries) >= int(max_physical_pairs):
+                                    need_low = (not is_synthetic) and ((n_low_b_found + shard_low_added) < int(min_low_b_pairs))
+                                    need_mid = (not is_synthetic) and ((n_mid_b_found + shard_mid_added) < int(min_mid_b_pairs))
+                                    need_high = (not is_synthetic) and ((n_high_b_found + shard_high_added) < int(min_high_b_pairs))
+                                    if not (
+                                        (need_low and b_stratum == "abs_b_lt_10")
+                                        or (need_mid and b_stratum == "abs_b_10_to_20")
+                                        or (need_high and b_stratum == "abs_b_ge_20")
+                                    ):
+                                        continue
+
+                            def _build_extra_nbs_for(
+                                st_self: dict[str, Any], st_partner: dict[str, Any]
+                            ) -> tuple[GaiaNeighbor, ...]:
+                                extras: list[GaiaNeighbor] = []
+                                seen_nb_ids: set[str] = {st_self["sid_str"], st_partner["sid_str"]}
+
+                                ball_curr = tree.query_ball_point(
                                     st_self["xyz"], r=max_chord * (1.0 + 1e-6)
                                 )
-                                _ensure_tp_buf(ball_buf)
-                                for idx_m in ball_buf:
-                                    m_str = str(buf_arrs["sid"][idx_m].item())
+                                _ensure_tp_curr(ball_curr)
+                                for idx_m in ball_curr:
+                                    m_str = str(sid_v[idx_m].item())
                                     if m_str in seen_nb_ids:
                                         continue
                                     sep_m_arr, pa_m_arr = compute_pair_sep_and_pa_rad(
-                                        st_self["ra"],
-                                        st_self["dec"],
-                                        buf_arrs["ra"][idx_m],
-                                        buf_arrs["dec"][idx_m],
+                                        st_self["ra"], st_self["dec"], ra_v[idx_m], dec_v[idx_m]
                                     )
                                     sep_m = float(sep_m_arr)
                                     if sep_m < constants.scan_mask_max_sep_arcsec and (
-                                        float(buf_arrs["gmag"][idx_m])
+                                        float(gmag_v[idx_m])
                                         <= float(st_self["gmag"]) + constants.scan_mask_neighbor_delta_g_max
                                     ):
                                         seen_nb_ids.add(m_str)
@@ -4181,390 +4782,508 @@ def run_sdev_pretest_s0(
                                                 neighbor_id=m_str,
                                                 sep_arcsec=sep_m,
                                                 pa_rad=float(pa_m_arr),
-                                                g_mag=float(buf_arrs["gmag"][idx_m]),
+                                                g_mag=float(gmag_v[idx_m]),
                                                 is_synthetic=bool(is_synthetic),
                                             )
                                         )
-                                        if buf_in_sdev[idx_m]:
+                                        if in_sdev_v[idx_m]:
                                             partition_records_by_sid.setdefault(
                                                 m_str,
                                                 PartitionRecord(
                                                     partition="S_dev",
                                                     source_id=m_str,
-                                                    ra_deg=float(buf_arrs["ra"][idx_m]),
-                                                    dec_deg=float(buf_arrs["dec"][idx_m]),
+                                                    ra_deg=float(ra_v[idx_m]),
+                                                    dec_deg=float(dec_v[idx_m]),
                                                     role="k_neighbor",
                                                 ),
                                             )
-                            return tuple(extras)
 
-                        _, pa_br_rad = compute_pair_sep_and_pa_rad(
-                            st_br["ra"], st_br["dec"], st_fa["ra"], st_fa["dec"]
-                        )
-                        sep_fa_arr, pa_fa_rad = compute_pair_sep_and_pa_rad(
-                            st_fa["ra"], st_fa["dec"], st_br["ra"], st_br["dec"]
-                        )
+                                if buf_tree is not None and buf_arrs is not None:
+                                    ball_buf = buf_tree.query_ball_point(
+                                        st_self["xyz"], r=max_chord * (1.0 + 1e-6)
+                                    )
+                                    _ensure_tp_buf(ball_buf)
+                                    for idx_m in ball_buf:
+                                        m_str = str(buf_arrs["sid"][idx_m].item())
+                                        if m_str in seen_nb_ids:
+                                            continue
+                                        sep_m_arr, pa_m_arr = compute_pair_sep_and_pa_rad(
+                                            st_self["ra"],
+                                            st_self["dec"],
+                                            buf_arrs["ra"][idx_m],
+                                            buf_arrs["dec"][idx_m],
+                                        )
+                                        sep_m = float(sep_m_arr)
+                                        if sep_m < constants.scan_mask_max_sep_arcsec and (
+                                            float(buf_arrs["gmag"][idx_m])
+                                            <= float(st_self["gmag"]) + constants.scan_mask_neighbor_delta_g_max
+                                        ):
+                                            seen_nb_ids.add(m_str)
+                                            extras.append(
+                                                GaiaNeighbor(
+                                                    neighbor_id=m_str,
+                                                    sep_arcsec=sep_m,
+                                                    pa_rad=float(pa_m_arr),
+                                                    g_mag=float(buf_arrs["gmag"][idx_m]),
+                                                    is_synthetic=bool(is_synthetic),
+                                                )
+                                            )
+                                            if buf_in_sdev[idx_m]:
+                                                partition_records_by_sid.setdefault(
+                                                    m_str,
+                                                    PartitionRecord(
+                                                        partition="S_dev",
+                                                        source_id=m_str,
+                                                        ra_deg=float(buf_arrs["ra"][idx_m]),
+                                                        dec_deg=float(buf_arrs["dec"][idx_m]),
+                                                        role="k_neighbor",
+                                                    ),
+                                                )
+                                return tuple(extras)
 
-                        seen_phys_ids.add(phys_id)
-                        if b_stratum == "abs_b_lt_10":
-                            shard_low_added += 1
-                        elif b_stratum == "abs_b_10_to_20":
-                            shard_mid_added += 1
-                        else:
-                            shard_high_added += 1
-                        if is_crit:
-                            shard_crit_added += 1
+                            _, pa_br_rad = compute_pair_sep_and_pa_rad(
+                                st_br["ra"], st_br["dec"], st_fa["ra"], st_fa["dec"]
+                            )
+                            sep_fa_arr, pa_fa_rad = compute_pair_sep_and_pa_rad(
+                                st_fa["ra"], st_fa["dec"], st_br["ra"], st_br["dec"]
+                            )
 
-                        partition_records_by_sid[st_br["sid_str"]] = PartitionRecord(
-                            partition="S_dev",
-                            source_id=st_br["sid_str"],
-                            ra_deg=st_br["ra"],
-                            dec_deg=st_br["dec"],
-                            role="target",
-                        )
-                        partition_records_by_sid[st_fa["sid_str"]] = PartitionRecord(
-                            partition="S_dev",
-                            source_id=st_fa["sid_str"],
-                            ra_deg=st_fa["ra"],
-                            dec_deg=st_fa["dec"],
-                            role="target",
-                        )
-
-                        sids_by_gs_key.setdefault(st_br["gs_key"], []).append(st_br["raw_sid"])
-                        sids_by_gs_key.setdefault(st_fa["gs_key"], []).append(st_fa["raw_sid"])
-
-                        _, ecl_lat_br = icrs_to_ecliptic_lon_lat_deg(
-                            np.array([st_br["ra"]], dtype=np.float64),
-                            np.array([st_br["dec"]], dtype=np.float64),
-                        )
-                        _, ecl_lat_fa = icrs_to_ecliptic_lon_lat_deg(
-                            np.array([st_fa["ra"]], dtype=np.float64),
-                            np.array([st_fa["dec"]], dtype=np.float64),
-                        )
-
-                        shard_phys_entries.append(
-                            {
-                                "physical_pair_id": phys_id,
-                                "gs_key": gs_key,
-                                "is_cross_shard_pair": bool(is_cross),
-                                "is_oversampled_critical_cell": bool(oversample_critical_only),
-                                "is_from_10_11": bool(
-                                    _gs_key_region_token(st_br["gs_key"]).startswith(("10", "11"))
-                                    or _gs_key_region_token(st_fa["gs_key"]).startswith(("10", "11"))
-                                ),
-                                "brighter": {
-                                    "raw_sid": st_br["raw_sid"],
-                                    "source_id": st_br["sid_str"],
-                                    "neighbor_id": st_fa["sid_str"],
-                                    "ra_deg": st_br["ra"],
-                                    "dec_deg": st_br["dec"],
-                                    "galactic_b_deg": st_br["gal_b"],
-                                    "ecliptic_lat_deg": float(ecl_lat_br[0]),
-                                    "sep_arcsec": sep_ab,
-                                    "pa_rad": float(pa_br_rad),
-                                    "g_mag_star": st_br["gmag"],
-                                    "g_mag_neighbor": st_fa["gmag"],
-                                    "f0_ref_e_s": st_br["gflux"],
-                                    "sector_tess_ref": st_br["sec_ref"],
-                                    "extra_neighbors": _build_extra_nbs_for(st_br, st_fa),
-                                },
-                                "fainter": {
-                                    "raw_sid": st_fa["raw_sid"],
-                                    "source_id": st_fa["sid_str"],
-                                    "neighbor_id": st_br["sid_str"],
-                                    "ra_deg": st_fa["ra"],
-                                    "dec_deg": st_fa["dec"],
-                                    "galactic_b_deg": st_fa["gal_b"],
-                                    "ecliptic_lat_deg": float(ecl_lat_fa[0]),
-                                    "sep_arcsec": float(sep_fa_arr),
-                                    "pa_rad": float(pa_fa_rad),
-                                    "g_mag_star": st_fa["gmag"],
-                                    "g_mag_neighbor": st_br["gmag"],
-                                    "f0_ref_e_s": st_fa["gflux"],
-                                    "sector_tess_ref": st_fa["sec_ref"],
-                                    "extra_neighbors": _build_extra_nbs_for(st_fa, st_br),
-                                },
-                            }
-                        )
-
-                if shard_phys_entries:
-                    ep_by_sid: dict[Any, dict[str, np.ndarray]] = {}
-                    for k_gs, sids_list in sids_by_gs_key.items():
-                        ep_comp = active_client.find_companion_keys(
-                            EPOCH_PHOTOMETRY_PREFIX, k_gs
-                        )
-                        target_ep_sids = np.asarray(sorted(set(sids_list)))
-                        for ep_k in ep_comp:
-                            for _, _, ep_rg in active_client.iter_row_groups(
-                                ep_k,
-                                s0_ep_cols,
-                                target_source_ids=target_ep_sids,
-                            ):
-                                if ep_rg.num_rows == 0:
-                                    del ep_rg
-                                    continue
-                                norm_e = normalize_epoch_photometry_table(
-                                    ep_rg, target_source_ids=target_ep_sids
-                                )
-                                for s_unique in np.unique(norm_e["source_id"]).tolist():
-                                    m_s = norm_e["source_id"] == s_unique
-                                    prev = ep_by_sid.get(s_unique)
-                                    if prev is None:
-                                        ep_by_sid[s_unique] = {
-                                            k: v[m_s] for k, v in norm_e.items()
-                                        }
-                                    else:
-                                        ep_by_sid[s_unique] = {
-                                            k: np.concatenate((prev[k], v[m_s]))
-                                            for k, v in norm_e.items()
-                                        }
-                                del norm_e, ep_rg
-
-                    miss_dict = selection_attrition["n_pairs_dropped_missing_epoch_photometry"]
-                    for entry in shard_phys_entries:
-                        has_br = entry["brighter"]["raw_sid"] in ep_by_sid
-                        has_fa = entry["fainter"]["raw_sid"] in ep_by_sid
-                        if has_br and has_fa:
-                            entry["brighter"]["epochs"] = ep_by_sid[entry["brighter"]["raw_sid"]]
-                            entry["fainter"]["epochs"] = ep_by_sid[entry["fainter"]["raw_sid"]]
-                            physical_pairs.append(entry)
-                            b_str = _galactic_b_stratum(entry["brighter"]["galactic_b_deg"])
-                            if b_str == "abs_b_lt_10":
-                                n_low_b_found += 1
-                            elif b_str == "abs_b_10_to_20":
-                                n_mid_b_found += 1
+                            seen_phys_ids.add(phys_id)
+                            if b_stratum == "abs_b_lt_10":
+                                shard_low_added += 1
+                            elif b_stratum == "abs_b_10_to_20":
+                                shard_mid_added += 1
                             else:
-                                n_high_b_found += 1
-                            if _is_critical_cell_pair(
-                                entry["brighter"]["sep_arcsec"],
-                                entry["brighter"]["galactic_b_deg"],
-                            ):
-                                n_crit_found += 1
-                            if entry["is_cross_shard_pair"]:
-                                selection_attrition["n_cross_shard_pairs_found"] += 1
-                            if entry["is_from_10_11"]:
-                                prefix_10_11_trace["n_pairs_found_in_10_11"] += 1
-                            if entry["is_oversampled_critical_cell"]:
-                                selection_attrition["n_pairs_retained_oversampled_critical_cell"] += 1
+                                shard_high_added += 1
+                            if is_crit:
+                                shard_crit_added += 1
+
+                            partition_records_by_sid[st_br["sid_str"]] = PartitionRecord(
+                                partition="S_dev",
+                                source_id=st_br["sid_str"],
+                                ra_deg=st_br["ra"],
+                                dec_deg=st_br["dec"],
+                                role="target",
+                            )
+                            partition_records_by_sid[st_fa["sid_str"]] = PartitionRecord(
+                                partition="S_dev",
+                                source_id=st_fa["sid_str"],
+                                ra_deg=st_fa["ra"],
+                                dec_deg=st_fa["dec"],
+                                role="target",
+                            )
+
+                            sids_by_gs_key.setdefault(st_br["gs_key"], []).append(st_br["raw_sid"])
+                            sids_by_gs_key.setdefault(st_fa["gs_key"], []).append(st_fa["raw_sid"])
+
+                            _, ecl_lat_br = icrs_to_ecliptic_lon_lat_deg(
+                                np.array([st_br["ra"]], dtype=np.float64),
+                                np.array([st_br["dec"]], dtype=np.float64),
+                            )
+                            _, ecl_lat_fa = icrs_to_ecliptic_lon_lat_deg(
+                                np.array([st_fa["ra"]], dtype=np.float64),
+                                np.array([st_fa["dec"]], dtype=np.float64),
+                            )
+
+                            shard_phys_entries.append(
+                                {
+                                    "physical_pair_id": phys_id,
+                                    "gs_key": gs_key,
+                                    "is_cross_shard_pair": bool(is_cross),
+                                    "is_oversampled_critical_cell": bool(oversample_critical_only),
+                                    "is_from_10_11": bool(
+                                        _gs_key_region_token(st_br["gs_key"]).startswith(("10", "11"))
+                                        or _gs_key_region_token(st_fa["gs_key"]).startswith(("10", "11"))
+                                    ),
+                                    "brighter": {
+                                        "raw_sid": st_br["raw_sid"],
+                                        "source_id": st_br["sid_str"],
+                                        "neighbor_id": st_fa["sid_str"],
+                                        "ra_deg": st_br["ra"],
+                                        "dec_deg": st_br["dec"],
+                                        "galactic_b_deg": st_br["gal_b"],
+                                        "ecliptic_lat_deg": float(ecl_lat_br[0]),
+                                        "sep_arcsec": sep_ab,
+                                        "pa_rad": float(pa_br_rad),
+                                        "g_mag_star": st_br["gmag"],
+                                        "g_mag_neighbor": st_fa["gmag"],
+                                        "f0_ref_e_s": st_br["gflux"],
+                                        "sector_tess_ref": st_br["sec_ref"],
+                                        "extra_neighbors": _build_extra_nbs_for(st_br, st_fa),
+                                    },
+                                    "fainter": {
+                                        "raw_sid": st_fa["raw_sid"],
+                                        "source_id": st_fa["sid_str"],
+                                        "neighbor_id": st_br["sid_str"],
+                                        "ra_deg": st_fa["ra"],
+                                        "dec_deg": st_fa["dec"],
+                                        "galactic_b_deg": st_fa["gal_b"],
+                                        "ecliptic_lat_deg": float(ecl_lat_fa[0]),
+                                        "sep_arcsec": float(sep_fa_arr),
+                                        "pa_rad": float(pa_fa_rad),
+                                        "g_mag_star": st_fa["gmag"],
+                                        "g_mag_neighbor": st_br["gmag"],
+                                        "f0_ref_e_s": st_fa["gflux"],
+                                        "sector_tess_ref": st_fa["sec_ref"],
+                                        "extra_neighbors": _build_extra_nbs_for(st_fa, st_br),
+                                    },
+                                }
+                            )
+
+                    if shard_phys_entries:
+                        ep_by_sid: dict[Any, dict[str, np.ndarray]] = {}
+                        for k_gs, sids_list in sids_by_gs_key.items():
+                            ep_comp = active_client.find_companion_keys(
+                                EPOCH_PHOTOMETRY_PREFIX, k_gs
+                            )
+                            target_ep_sids = np.asarray(sorted(set(sids_list)))
+                            for ep_k in ep_comp:
+                                for _, _, ep_rg in active_client.iter_row_groups(
+                                    ep_k,
+                                    s0_ep_cols,
+                                    target_source_ids=target_ep_sids,
+                                ):
+                                    if ep_rg.num_rows == 0:
+                                        del ep_rg
+                                        continue
+                                    norm_e = normalize_epoch_photometry_table(
+                                        ep_rg, target_source_ids=target_ep_sids
+                                    )
+                                    for s_unique in np.unique(norm_e["source_id"]).tolist():
+                                        m_s = norm_e["source_id"] == s_unique
+                                        prev = ep_by_sid.get(s_unique)
+                                        if prev is None:
+                                            ep_by_sid[s_unique] = {
+                                                k: v[m_s] for k, v in norm_e.items()
+                                            }
+                                        else:
+                                            ep_by_sid[s_unique] = {
+                                                k: np.concatenate((prev[k], v[m_s]))
+                                                for k, v in norm_e.items()
+                                            }
+                                    del norm_e, ep_rg
+
+                        miss_dict = selection_attrition["n_pairs_dropped_missing_epoch_photometry"]
+                        for entry in shard_phys_entries:
+                            has_br = entry["brighter"]["raw_sid"] in ep_by_sid
+                            has_fa = entry["fainter"]["raw_sid"] in ep_by_sid
+                            if has_br and has_fa:
+                                entry["brighter"]["epochs"] = ep_by_sid[entry["brighter"]["raw_sid"]]
+                                entry["fainter"]["epochs"] = ep_by_sid[entry["fainter"]["raw_sid"]]
+                                physical_pairs.append(entry)
+                                b_str = _galactic_b_stratum(entry["brighter"]["galactic_b_deg"])
+                                if b_str == "abs_b_lt_10":
+                                    n_low_b_found += 1
+                                elif b_str == "abs_b_10_to_20":
+                                    n_mid_b_found += 1
+                                else:
+                                    n_high_b_found += 1
+                                if _is_critical_cell_pair(
+                                    entry["brighter"]["sep_arcsec"],
+                                    entry["brighter"]["galactic_b_deg"],
+                                ):
+                                    n_crit_found += 1
+                                if entry["is_cross_shard_pair"]:
+                                    selection_attrition["n_cross_shard_pairs_found"] += 1
+                                if entry["is_from_10_11"]:
+                                    prefix_10_11_trace["n_pairs_found_in_10_11"] += 1
+                                if entry["is_oversampled_critical_cell"]:
+                                    selection_attrition["n_pairs_retained_oversampled_critical_cell"] += 1
+                                else:
+                                    selection_attrition["n_pairs_retained_base"] += 1
                             else:
-                                selection_attrition["n_pairs_retained_base"] += 1
-                        else:
-                            miss_dict["total"] += 1
-                            if (not has_br) and (not has_fa):
-                                miss_dict["missing_both"] += 1
-                            elif not has_br:
-                                miss_dict["missing_brighter"] += 1
-                            else:
-                                miss_dict["missing_fainter"] += 1
+                                miss_dict["total"] += 1
+                                if (not has_br) and (not has_fa):
+                                    miss_dict["missing_both"] += 1
+                                elif not has_br:
+                                    miss_dict["missing_brighter"] += 1
+                                else:
+                                    miss_dict["missing_fainter"] += 1
 
-            # Retener estrellas de frontera del shard actual en el buffer cross-shard
-            b_mask = _extract_boundary_star_mask(
-                ra_v,
-                dec_v,
-                gs_key,
-                buffer_arcsec,
-                is_adaptive=is_adaptive_quadtree,
-                resolved_face_by_token=resolved_face_map,
-            )
-            if np.any(b_mask):
-                buf_sid.append(sid_v[b_mask])
-                buf_ra.append(ra_v[b_mask])
-                buf_dec.append(dec_v[b_mask])
-                buf_gmag.append(gmag_v[b_mask])
-                buf_gflux.append(gflux_v[b_mask])
-                buf_strict_corr.append(strict_corr_v[b_mask])
-                buf_xyz.append(xyz_v[b_mask])
-                buf_gal_b.append(gal_b_pre[b_mask])
-                buf_gs_key.append([gs_key] * int(np.sum(b_mask)))
-                buf_tree_cache = None
-                buf_arrays_cache = None
-
-        # Iterador round-robin sobre los 3 estratos |b|
-        it_lt10 = _lazy_region_shard_keys(active_client, sdev_strata_lt10)
-        it_mid = _lazy_region_shard_keys(active_client, sdev_strata_mid)
-        it_ge20 = _lazy_region_shard_keys(active_client, sdev_strata_ge20)
-        has_any_strata = bool(sdev_strata_lt10 or sdev_strata_mid or sdev_strata_ge20)
-
-        if not has_any_strata:
-            for gs_key in active_client.list_parquet_keys(GAIA_SOURCE_PREFIX):
-                _process_gaia_source_shard(gs_key, oversample_critical_only=False)
-                if len(physical_pairs) >= int(max_physical_pairs):
-                    break
-        else:
-            lt_alive = len(sdev_strata_lt10) > 0
-            mid_alive = len(sdev_strata_mid) > 0
-            ge_alive = len(sdev_strata_ge20) > 0
-            while lt_alive or mid_alive or ge_alive:
-                progressed = False
-                if lt_alive and (is_synthetic or n_low_b_found < low_b_cap):
-                    nxt = next(it_lt10, None)
-                    if nxt is None:
-                        lt_alive = False
-                    else:
-                        progressed = True
-                        _process_gaia_source_shard(nxt, oversample_critical_only=False)
-                if mid_alive and (is_synthetic or n_mid_b_found < mid_b_cap):
-                    nxt = next(it_mid, None)
-                    if nxt is None:
-                        mid_alive = False
-                    else:
-                        progressed = True
-                        _process_gaia_source_shard(nxt, oversample_critical_only=False)
-                if ge_alive and (is_synthetic or n_high_b_found < high_b_cap):
-                    nxt = next(it_ge20, None)
-                    if nxt is None:
-                        ge_alive = False
-                    else:
-                        progressed = True
-                        _process_gaia_source_shard(nxt, oversample_critical_only=False)
-
-                strata_ok = is_synthetic or (
-                    n_low_b_found >= int(min_low_b_pairs)
-                    and n_mid_b_found >= int(min_mid_b_pairs)
-                    and n_high_b_found >= int(min_high_b_pairs)
+                # Retener estrellas de frontera del shard actual en el buffer cross-shard
+                b_mask = _extract_boundary_star_mask(
+                    ra_v,
+                    dec_v,
+                    gs_key,
+                    buffer_arcsec,
+                    is_adaptive=is_adaptive_quadtree,
+                    resolved_face_by_token=resolved_face_map,
                 )
-                if len(physical_pairs) >= int(max_physical_pairs) and strata_ok:
-                    break
-                if not progressed:
-                    break
+                if np.any(b_mask):
+                    buf_sid.append(sid_v[b_mask])
+                    buf_ra.append(ra_v[b_mask])
+                    buf_dec.append(dec_v[b_mask])
+                    buf_gmag.append(gmag_v[b_mask])
+                    buf_gflux.append(gflux_v[b_mask])
+                    buf_strict_corr.append(strict_corr_v[b_mask])
+                    buf_xyz.append(xyz_v[b_mask])
+                    buf_gal_b.append(gal_b_pre[b_mask])
+                    buf_gs_key.append([gs_key] * int(np.sum(b_mask)))
+                    buf_tree_cache = None
+                    buf_arrays_cache = None
 
-            # Fase de sobremuestreo estratificado de la celda critica [0.80", 1.20") x |b| >= 20 deg
-            if eff_min_critical_cell_pairs > 0 and n_crit_found < eff_min_critical_cell_pairs:
-                while ge_alive and n_crit_found < eff_min_critical_cell_pairs:
-                    nxt = next(it_ge20, None)
-                    if nxt is None:
-                        ge_alive = False
+                _maybe_log_shard_progress(
+                    oversample_critical_only,
+                    len(physical_pairs) - pairs_before_shard,
+                )
+
+            # Iterador round-robin sobre los 3 estratos |b|
+            it_lt10 = _lazy_region_shard_keys(active_client, sdev_strata_lt10)
+            it_mid = _lazy_region_shard_keys(active_client, sdev_strata_mid)
+            it_ge20 = _lazy_region_shard_keys(active_client, sdev_strata_ge20)
+            has_any_strata = bool(sdev_strata_lt10 or sdev_strata_mid or sdev_strata_ge20)
+
+            if not has_any_strata:
+                for gs_key in active_client.list_parquet_keys(GAIA_SOURCE_PREFIX):
+                    _process_gaia_source_shard(gs_key, oversample_critical_only=False)
+                    if len(physical_pairs) >= int(max_physical_pairs):
                         break
-                    _process_gaia_source_shard(nxt, oversample_critical_only=True)
-
-        if not physical_pairs:
-            raise RuntimeError(
-                "No se encontraron pares validos en [0.80\", 2.5\"] con series de epocas en S_dev."
-            )
-
-        validate_partition_disjointness(
-            [*partition_records_by_sid.values(), *external_partition_records],
-            guard_radius_arcsec=manifest.guard_radius_arcsec,
-        )
-
-        # 3. Pesos inversos (IPW) para celda critica y pesos de post-estratificacion
-        n_base_crit = sum(
-            1
-            for p in physical_pairs
-            if (not p["is_oversampled_critical_cell"])
-            and _is_critical_cell_pair(
-                p["brighter"]["sep_arcsec"], p["brighter"]["galactic_b_deg"]
-            )
-        )
-        n_over_crit = sum(1 for p in physical_pairs if p["is_oversampled_critical_cell"])
-        n_tot_crit = n_base_crit + n_over_crit
-        ipw_fallback_used = False
-        if n_over_crit > 0:
-            if n_base_crit > 0:
-                crit_ipw = float(n_base_crit) / float(n_tot_crit)
             else:
-                ipw_fallback_used = True
-                pop_hi = max(int(pop_counts_by_stratum["abs_b_ge_20"]), 1)
-                crit_ipw = (
-                    float(pop_crit_in_high_b) / float(pop_hi)
-                    if pop_crit_in_high_b > 0
-                    else (1.0 / float(n_tot_crit))
-                )
-        else:
-            crit_ipw = 1.0
+                lt_alive = len(sdev_strata_lt10) > 0
+                mid_alive = len(sdev_strata_mid) > 0
+                ge_alive = len(sdev_strata_ge20) > 0
+                while lt_alive or mid_alive or ge_alive:
+                    progressed = False
+                    if lt_alive and (is_synthetic or n_low_b_found < low_b_cap):
+                        nxt = next(it_lt10, None)
+                        if nxt is None:
+                            lt_alive = False
+                        else:
+                            progressed = True
+                            _process_gaia_source_shard(nxt, oversample_critical_only=False)
+                    if mid_alive and (is_synthetic or n_mid_b_found < mid_b_cap):
+                        nxt = next(it_mid, None)
+                        if nxt is None:
+                            mid_alive = False
+                        else:
+                            progressed = True
+                            _process_gaia_source_shard(nxt, oversample_critical_only=False)
+                    if ge_alive and (is_synthetic or n_high_b_found < high_b_cap):
+                        nxt = next(it_ge20, None)
+                        if nxt is None:
+                            ge_alive = False
+                        else:
+                            progressed = True
+                            _process_gaia_source_shard(nxt, oversample_critical_only=False)
 
-        sampling_weights = np.ones(len(physical_pairs), dtype=np.float64)
-        pair_strata: list[str] = []
-        for idx_p, phys in enumerate(physical_pairs):
-            is_crit = _is_critical_cell_pair(
-                phys["brighter"]["sep_arcsec"], phys["brighter"]["galactic_b_deg"]
+                    strata_ok = is_synthetic or (
+                        n_low_b_found >= int(min_low_b_pairs)
+                        and n_mid_b_found >= int(min_mid_b_pairs)
+                        and n_high_b_found >= int(min_high_b_pairs)
+                    )
+                    if len(physical_pairs) >= int(max_physical_pairs) and strata_ok:
+                        break
+                    if not progressed:
+                        break
+
+                # Fase de sobremuestreo estratificado de la celda critica [0.80", 1.20") x |b| >= 20 deg
+                if eff_min_critical_cell_pairs > 0 and n_crit_found < eff_min_critical_cell_pairs:
+                    while ge_alive and n_crit_found < eff_min_critical_cell_pairs:
+                        nxt = next(it_ge20, None)
+                        if nxt is None:
+                            ge_alive = False
+                            break
+                        _process_gaia_source_shard(nxt, oversample_critical_only=True)
+
+            if not physical_pairs:
+                raise RuntimeError(
+                    "No se encontraron pares validos en [0.80\", 2.5\"] con series de epocas en S_dev."
+                )
+
+            validate_partition_disjointness(
+                [*partition_records_by_sid.values(), *external_partition_records],
+                guard_radius_arcsec=manifest.guard_radius_arcsec,
             )
-            w_p = crit_ipw if (n_over_crit > 0 and is_crit) else 1.0
-            phys["sampling_weight"] = float(w_p)
-            sampling_weights[idx_p] = float(w_p)
-            pair_strata.append(_galactic_b_stratum(phys["brighter"]["galactic_b_deg"]))
 
-        if stratum_population_weights is not None:
-            raw_post = {
-                str(k): float(v)
-                for k, v in stratum_population_weights.items()
-                if float(v) > 0.0
+            # 3. Pesos inversos (IPW) para celda critica y pesos de post-estratificacion
+            n_base_crit = sum(
+                1
+                for p in physical_pairs
+                if (not p["is_oversampled_critical_cell"])
+                and _is_critical_cell_pair(
+                    p["brighter"]["sep_arcsec"], p["brighter"]["galactic_b_deg"]
+                )
+            )
+            n_over_crit = sum(1 for p in physical_pairs if p["is_oversampled_critical_cell"])
+            n_tot_crit = n_base_crit + n_over_crit
+            ipw_fallback_used = False
+            if n_over_crit > 0:
+                if n_base_crit > 0:
+                    crit_ipw = float(n_base_crit) / float(n_tot_crit)
+                else:
+                    ipw_fallback_used = True
+                    pop_hi = max(int(pop_counts_by_stratum["abs_b_ge_20"]), 1)
+                    crit_ipw = (
+                        float(pop_crit_in_high_b) / float(pop_hi)
+                        if pop_crit_in_high_b > 0
+                        else (1.0 / float(n_tot_crit))
+                    )
+            else:
+                crit_ipw = 1.0
+
+            ipw_metadata = {
+                "ipw_fallback_used": ipw_fallback_used,
+                "n_base_critical_cell": n_base_crit,
+                "n_oversampled_critical_cell": n_over_crit,
+                "critical_cell_sampling_weight": float(crit_ipw),
             }
-        else:
-            present_s = sorted(set(pair_strata))
-            raw_post = {
-                h: float(pop_counts_by_stratum.get(h, 0))
-                for h in present_s
-                if pop_counts_by_stratum.get(h, 0) > 0
-            }
-            if not raw_post:
+
+            sampling_weights = np.ones(len(physical_pairs), dtype=np.float64)
+            pair_strata = []
+            for idx_p, phys in enumerate(physical_pairs):
+                is_crit = _is_critical_cell_pair(
+                    phys["brighter"]["sep_arcsec"], phys["brighter"]["galactic_b_deg"]
+                )
+                w_p = crit_ipw if (n_over_crit > 0 and is_crit) else 1.0
+                phys["sampling_weight"] = float(w_p)
+                sampling_weights[idx_p] = float(w_p)
+                pair_strata.append(_galactic_b_stratum(phys["brighter"]["galactic_b_deg"]))
+
+            if stratum_population_weights is not None:
                 raw_post = {
-                    h: float(sum(1 for s in pair_strata if s == h)) for h in present_s
+                    str(k): float(v)
+                    for k, v in stratum_population_weights.items()
+                    if float(v) > 0.0
                 }
-        post_sum = float(sum(raw_post.values()))
-        poststratification_weights = {
-            h: float(v) / post_sum for h, v in sorted(raw_post.items())
-        }
+            else:
+                present_s = sorted(set(pair_strata))
+                raw_post = {
+                    h: float(pop_counts_by_stratum.get(h, 0))
+                    for h in present_s
+                    if pop_counts_by_stratum.get(h, 0) > 0
+                }
+                if not raw_post:
+                    raw_post = {
+                        h: float(sum(1 for s in pair_strata if s == h)) for h in present_s
+                    }
+            post_sum = float(sum(raw_post.values()))
+            poststratification_weights = {
+                h: float(v) / post_sum for h, v in sorted(raw_post.items())
+            }
 
-        # 4. Pre-computar insumos geometricos y de epocas por par fisico (SIN flujos)
-        prepared_pairs: list[dict[str, Any]] = []
-        for phys in physical_pairs:
-            phys_id = str(phys["physical_pair_id"])
-            comp_prepped: dict[str, dict[str, Any]] = {}
-            for role_name in ("brighter", "fainter"):
-                comp = phys[role_name]
-                ep_data = comp["epochs"]
-                comp_pair_id = f"{phys_id}_{role_name}"
-                sec_ref = int(comp["sector_tess_ref"])
-                cad_label, t_exp_d = sector_ffi_cadence_and_texp_d(sec_ref)
-                sec_mid_btjd = sdev_filter.sector_mid_btjd(sec_ref)
+            # 4. Pre-computar insumos geometricos y de epocas por par fisico (SIN flujos)
+            prepared_pairs = []
+            for phys in physical_pairs:
+                phys_id = str(phys["physical_pair_id"])
+                comp_prepped: dict[str, dict[str, Any]] = {}
+                for role_name in ("brighter", "fainter"):
+                    comp = phys[role_name]
+                    ep_data = comp["epochs"]
+                    comp_pair_id = f"{phys_id}_{role_name}"
+                    sec_ref = int(comp["sector_tess_ref"])
+                    cad_label, t_exp_d = sector_ffi_cadence_and_texp_d(sec_ref)
+                    sec_mid_btjd = sdev_filter.sector_mid_btjd(sec_ref)
 
-                g_obs_time = np.asarray(ep_data["g_obs_time"], dtype=np.float64)
-                g_flux_err = np.asarray(ep_data["g_flux_error"], dtype=np.float64)
-                g_n_obs = np.asarray(ep_data["g_n_obs"], dtype=np.int64)
-                acq_flags = np.asarray(ep_data["transit_acq_flags"], dtype=np.int64)
-                proc_flags = np.asarray(ep_data["transit_proc_flags"], dtype=np.int64)
+                    g_obs_time = np.asarray(ep_data["g_obs_time"], dtype=np.float64)
+                    g_flux_err = np.asarray(ep_data["g_flux_error"], dtype=np.float64)
+                    g_n_obs = np.asarray(ep_data["g_n_obs"], dtype=np.int64)
+                    acq_flags = np.asarray(ep_data["transit_acq_flags"], dtype=np.int64)
+                    proc_flags = np.asarray(ep_data["transit_proc_flags"], dtype=np.int64)
 
-                rej_phot = map_dr4_rejected_by_photometry(
-                    g_n_obs=g_n_obs,
-                    g_obs_time=g_obs_time,
-                    g_flux_error=g_flux_err,
-                    transit_acq_flags=acq_flags,
-                    transit_proc_flags=proc_flags,
-                    rule=frozen_rule,
+                    rej_phot = map_dr4_rejected_by_photometry(
+                        g_n_obs=g_n_obs,
+                        g_obs_time=g_obs_time,
+                        g_flux_error=g_flux_err,
+                        transit_acq_flags=acq_flags,
+                        transit_proc_flags=proc_flags,
+                        rule=frozen_rule,
+                    )
+                    recon = reconstruct_scan_angle_rad(
+                        g_obs_time_tcb_d=g_obs_time,
+                        ra_star_deg=comp["ra_deg"],
+                        dec_star_deg=comp["dec_deg"],
+                        scan_law_index=scan_law_index,
+                        apply_parallel_transport=True,
+                    )
+                    t_tcb_safe = np.where(np.isfinite(g_obs_time), g_obs_time, 0.0)
+                    geom = S0PairGeometry(
+                        pair_id=comp_pair_id,
+                        star_id=comp["source_id"],
+                        neighbor_id=comp["neighbor_id"],
+                        sep_arcsec=comp["sep_arcsec"],
+                        pa_rad=comp["pa_rad"],
+                        g_mag_star=comp["g_mag_star"],
+                        g_mag_neighbor=comp["g_mag_neighbor"],
+                        extra_neighbors=comp["extra_neighbors"],
+                        is_synthetic=bool(is_synthetic),
+                    )
+                    comp_prepped[role_name] = {
+                        "comp": comp,
+                        "geom": geom,
+                        "g_flux_err": g_flux_err,
+                        "psi_rad": recon.psi_rad,
+                        "rej_phot": rej_phot,
+                        "t_tcb_safe": t_tcb_safe,
+                        "sec_ref": sec_ref,
+                        "cad_label": cad_label,
+                        "t_exp_d": t_exp_d,
+                        "sec_mid_btjd": sec_mid_btjd,
+                    }
+                prepared_pairs.append(
+                    {
+                        "phys": phys,
+                        "brighter": comp_prepped["brighter"],
+                        "fainter": comp_prepped["fainter"],
+                    }
                 )
-                recon = reconstruct_scan_angle_rad(
-                    g_obs_time_tcb_d=g_obs_time,
-                    ra_star_deg=comp["ra_deg"],
-                    dec_star_deg=comp["dec_deg"],
-                    scan_law_index=scan_law_index,
-                    apply_parallel_transport=True,
-                )
-                t_tcb_safe = np.where(np.isfinite(g_obs_time), g_obs_time, 0.0)
-                geom = S0PairGeometry(
-                    pair_id=comp_pair_id,
-                    star_id=comp["source_id"],
-                    neighbor_id=comp["neighbor_id"],
-                    sep_arcsec=comp["sep_arcsec"],
-                    pa_rad=comp["pa_rad"],
-                    g_mag_star=comp["g_mag_star"],
-                    g_mag_neighbor=comp["g_mag_neighbor"],
-                    extra_neighbors=comp["extra_neighbors"],
+
+            io_stats_selection = {
+                "bytes_downloaded": int(active_client.total_bytes_downloaded),
+                "range_requests": int(active_client.total_range_requests),
+            }
+
+            if ckpt_run_dir is not None:
+                _save_s0_checkpoint_a(
+                    ckpt_run_dir,
+                    run_fingerprint=run_fingerprint,
                     is_synthetic=bool(is_synthetic),
+                    prepared_pairs=prepared_pairs,
+                    selection_attrition=selection_attrition,
+                    prefix_10_11_trace=prefix_10_11_trace,
+                    poststratification_weights=poststratification_weights,
+                    ipw_metadata=ipw_metadata,
+                    sampling_weights=sampling_weights,
+                    pair_strata=pair_strata,
+                    io_stats_selection=io_stats_selection,
+                    partition_records=list(partition_records_by_sid.values()),
                 )
-                comp_prepped[role_name] = {
-                    "comp": comp,
-                    "geom": geom,
-                    "g_flux_err": g_flux_err,
-                    "psi_rad": recon.psi_rad,
-                    "rej_phot": rej_phot,
-                    "t_tcb_safe": t_tcb_safe,
-                    "sec_ref": sec_ref,
-                    "cad_label": cad_label,
-                    "t_exp_d": t_exp_d,
-                    "sec_mid_btjd": sec_mid_btjd,
-                }
-            prepared_pairs.append({"phys": phys, "brighter": comp_prepped["brighter"], "fainter": comp_prepped["fainter"]})
+
+        use_worker_pool = (n_workers_int > 1) and (len(prepared_pairs) > 1)
+        eff_workers = min(n_workers_int, len(prepared_pairs)) if use_worker_pool else 1
+        _log_progress(
+            verbose,
+            "S0-prep",
+            f"Preparacion lista: pairs={len(prepared_pairs)}, workers={eff_workers}, "
+            f"ckpt_a={'hit' if ckpt_a is not None else ('saved' if ckpt_run_dir is not None else 'off')} "
+            f"| downloaded={float(io_stats_selection['bytes_downloaded']) / (1024.0 * 1024.0):.2f} MB "
+            f"| elapsed={time.perf_counter() - t0_run:.1f}s",
+        )
+
+        worker_pool: ProcessPoolExecutor | None = None
+        prev_blas_env: dict[str, str | None] | None = None
+
+        def _get_worker_pool() -> ProcessPoolExecutor:
+            nonlocal worker_pool, prev_blas_env
+            if worker_pool is None:
+                prev_blas_env = {k: os.environ.get(k) for k in _BLAS_THREAD_ENV_VARS}
+                for env_k in _BLAS_THREAD_ENV_VARS:
+                    os.environ[env_k] = "1"
+                worker_inputs = _build_s0_worker_pair_inputs(prepared_pairs)
+                mp_ctx = multiprocessing.get_context("spawn")
+                worker_pool = ProcessPoolExecutor(
+                    max_workers=eff_workers,
+                    mp_context=mp_ctx,
+                    initializer=_init_s0_worker_pool,
+                    initargs=(
+                        worker_inputs,
+                        constants,
+                        int(m_t0),
+                        int(m_phase),
+                        int(n_mc),
+                        int(seed),
+                    ),
+                )
+            return worker_pool
 
         def _evaluate_all_pairs_for_spec(
             *,
@@ -4575,6 +5294,36 @@ def run_sdev_pretest_s0(
             spec_sigma_p_1sec_d: float,
             seed_offset: int,
         ) -> list[S0PhysicalPairMultiPhaseRecord]:
+            if use_worker_pool:
+                pool = _get_worker_pool()
+                n_p = len(prepared_pairs)
+                chunk_sz = max(
+                    1, min(16, (n_p + 2 * eff_workers - 1) // (2 * eff_workers))
+                )
+                tasks = [
+                    (
+                        c_start,
+                        min(n_p, c_start + chunk_sz),
+                        spec_noise,
+                        float(spec_period_d),
+                        float(spec_delta_g),
+                        float(spec_rho),
+                        float(spec_sigma_p_1sec_d),
+                        int(seed_offset),
+                    )
+                    for c_start in range(0, n_p, chunk_sz)
+                ]
+                ordered_recs: list[S0PhysicalPairMultiPhaseRecord | None] = [None] * n_p
+                for c_start_ret, chunk_recs in pool.map(_evaluate_s0_worker_chunk, tasks):
+                    for off_i, rec_i in enumerate(chunk_recs):
+                        ordered_recs[c_start_ret + off_i] = rec_i
+                out_parallel = [r for r in ordered_recs if r is not None]
+                if len(out_parallel) != n_p:
+                    raise RuntimeError(
+                        f"Evaluacion paralela S0 incompleta ({len(out_parallel)}/{n_p})."
+                    )
+                return out_parallel
+
             out_recs: list[S0PhysicalPairMultiPhaseRecord] = []
             for pair_idx, prep in enumerate(prepared_pairs):
                 phys = prep["phys"]
@@ -4613,230 +5362,454 @@ def run_sdev_pretest_s0(
                 out_recs.append(rec)
             return out_recs
 
-        # 5. Evaluacion canonica multi-fase (M_T0 fases estratificadas pareadas)
-        canonical_records = _evaluate_all_pairs_for_spec(
-            spec_noise=noise_params,
-            spec_period_d=CANONICAL_S0_PERIOD_D,
-            spec_delta_g=constants.s0_ref_depth,
-            spec_rho=CANONICAL_S0_RHO,
-            spec_sigma_p_1sec_d=CANONICAL_S0_SIGMA_P_1SEC_D,
-            seed_offset=0,
-        )
+        try:
+            ckpt_b_path = (
+                ckpt_run_dir / "canonical_summary.json"
+                if ckpt_run_dir is not None
+                else None
+            )
+            ckpt_b_data: dict[str, Any] | None = None
+            parquet_ready = (pairs_parquet_path is None) or pairs_parquet_path.exists()
+            if ckpt_b_path is not None and ckpt_b_path.exists() and parquet_ready:
+                raw_b = json.loads(ckpt_b_path.read_text(encoding="utf-8"))
+                if raw_b.get("run_fingerprint") == run_fingerprint:
+                    _assert_no_forbidden_flux_keys_in_ckpt(raw_b)
+                    ckpt_b_data = raw_b
 
-        # 6. Construir filas de s0_pairs_sdev.parquet (1 fila por componente)
-        parquet_rows: list[dict[str, Any]] = []
-        for prep, rec in zip(prepared_pairs, canonical_records):
-            phys = prep["phys"]
-            phys_id = str(phys["physical_pair_id"])
-            for role_name in ("brighter", "fainter"):
-                c_prep = prep[role_name]
-                comp = c_prep["comp"]
-                c_rec = rec.brighter if role_name == "brighter" else rec.fainter
-                f1 = c_rec.failure_fractions_1sec
-                fm = c_rec.failure_fractions_multisec
-                parquet_rows.append(
-                    {
-                        "pair_id": c_rec.pair_id,
-                        "physical_pair_id": phys_id,
-                        "component_role": role_name,
-                        "source_id": comp["source_id"],
-                        "neighbor_id": comp["neighbor_id"],
-                        "sector_tess_ref": c_prep["sec_ref"],
-                        "cadence_label": c_prep["cad_label"],
-                        "galactic_b_deg": comp["galactic_b_deg"],
-                        "ecliptic_lat_deg": comp["ecliptic_lat_deg"],
-                        "sep_arcsec": comp["sep_arcsec"],
-                        "pa_rad": comp["pa_rad"],
-                        "g_mag_star": comp["g_mag_star"],
-                        "g_mag_neighbor": comp["g_mag_neighbor"],
-                        "f0_ref_e_s": comp["f0_ref_e_s"],
-                        "n_extra_neighbors": len(comp["extra_neighbors"]),
-                        "window_class": c_rec.window_class,
-                        "sampling_weight": float(phys["sampling_weight"]),
-                        "is_oversampled_critical_cell": bool(phys["is_oversampled_critical_cell"]),
-                        "is_cross_shard_pair": bool(phys["is_cross_shard_pair"]),
-                        "n_total": c_rec.n_total,
-                        "n_valid_photometry": c_rec.n_valid_photometry,
-                        "n_clean": c_rec.n_clean,
-                        "in_target_sep_band": rec.in_target_sep_band,
-                        "p_phase_ge_2": c_rec.p_phase_ge_2,
-                        "rate_pass_1sec": c_rec.pass_rate_1sec,
-                        "rate_pass_multisec": c_rec.pass_rate_multisec,
-                        "rate_pair_pass_any_1sec": rec.pair_pass_any_1sec,
-                        "rate_pair_pass_any_multisec": rec.pair_pass_any_multisec,
-                        "rate_pair_pass_both_1sec": rec.pair_pass_both_1sec,
-                        "rate_pair_pass_both_multisec": rec.pair_pass_both_multisec,
-                        "e_n_in_1sec_median": c_rec.e_n_in_1sec_median,
-                        "pi_det_1sec_median": c_rec.pi_det_1sec_median,
-                        "e_n_in_multisec_median": c_rec.e_n_in_multisec_median,
-                        "pi_det_multisec_median": c_rec.pi_det_multisec_median,
-                        "fail_frac_n_clean_1sec": float(f1.get("n_clean_lt_10", 0.0)),
-                        "fail_frac_b3_1sec": float(f1.get("regime_b3", 0.0)),
-                        "fail_frac_enin_1sec": float(f1.get("e_n_in_lt_2", 0.0)),
-                        "fail_frac_pidet_1sec": float(f1.get("pi_det_lt_0p5", 0.0)),
-                        "fail_frac_n_clean_multisec": float(fm.get("n_clean_lt_10", 0.0)),
-                        "fail_frac_b3_multisec": float(fm.get("regime_b3", 0.0)),
-                        "fail_frac_enin_multisec": float(fm.get("e_n_in_lt_2", 0.0)),
-                        "fail_frac_pidet_multisec": float(fm.get("pi_det_lt_0p5", 0.0)),
-                        "is_synthetic": bool(is_synthetic),
-                    }
+            if ckpt_b_data is not None:
+                global_poststrat = ckpt_b_data["global_poststrat"]
+                scope_decision = ckpt_b_data["scope_decision"]
+                by_separation_bin = ckpt_b_data["by_separation_bin"]
+                by_galactic_lat = ckpt_b_data["by_galactic_lat"]
+                critical_cell_summary = ckpt_b_data["critical_cell_summary"]
+                by_sector = ckpt_b_data["by_sector"]
+                by_cadence = ckpt_b_data["by_cadence"]
+                by_ecliptic_lat_bin = ckpt_b_data["by_ecliptic_lat_bin"]
+                by_window_class_pair = ckpt_b_data["by_window_class_pair"]
+                idx_08_12 = [int(i) for i in ckpt_b_data["idx_08_12"]]
+                _log_progress(
+                    verbose,
+                    "S0-canon",
+                    f"Reanudado desde checkpoint canonico (pairs={len(prepared_pairs)}, "
+                    f"pair_pass_any_1sec={scope_decision['global_pair_pass_any_1sec_point']:.4f}) "
+                    f"| elapsed={time.perf_counter() - t0_run:.1f}s",
+                )
+            else:
+                t0_canon = time.perf_counter()
+                _log_progress(
+                    verbose,
+                    "S0-canon",
+                    f"Iniciando spec canonica (pairs={len(prepared_pairs)}, m_t0={int(m_t0)}, "
+                    f"n_mc={int(n_mc)}, workers={eff_workers}) "
+                    f"| elapsed={t0_canon - t0_run:.1f}s",
+                )
+                # 5. Evaluacion canonica multi-fase (M_T0 fases estratificadas pareadas)
+                canonical_records = _evaluate_all_pairs_for_spec(
+                    spec_noise=noise_params,
+                    spec_period_d=CANONICAL_S0_PERIOD_D,
+                    spec_delta_g=constants.s0_ref_depth,
+                    spec_rho=CANONICAL_S0_RHO,
+                    spec_sigma_p_1sec_d=CANONICAL_S0_SIGMA_P_1SEC_D,
+                    seed_offset=0,
                 )
 
-        if pairs_parquet_path is not None:
-            pa, _, pq = _require_pyarrow()
-            pairs_parquet_path.parent.mkdir(parents=True, exist_ok=True)
-            out_table = pa.Table.from_pylist(parquet_rows)
-            pq.write_table(out_table, pairs_parquet_path, compression="zstd")
+                # 6. Construir filas de s0_pairs_sdev.parquet (1 fila por componente)
+                parquet_rows: list[dict[str, Any]] = []
+                for prep, rec in zip(prepared_pairs, canonical_records):
+                    phys = prep["phys"]
+                    phys_id = str(phys["physical_pair_id"])
+                    for role_name in ("brighter", "fainter"):
+                        c_prep = prep[role_name]
+                        comp = c_prep["comp"]
+                        c_rec = rec.brighter if role_name == "brighter" else rec.fainter
+                        f1 = c_rec.failure_fractions_1sec
+                        fm = c_rec.failure_fractions_multisec
+                        parquet_rows.append(
+                            {
+                                "pair_id": c_rec.pair_id,
+                                "physical_pair_id": phys_id,
+                                "component_role": role_name,
+                                "source_id": comp["source_id"],
+                                "neighbor_id": comp["neighbor_id"],
+                                "sector_tess_ref": c_prep["sec_ref"],
+                                "cadence_label": c_prep["cad_label"],
+                                "galactic_b_deg": comp["galactic_b_deg"],
+                                "ecliptic_lat_deg": comp["ecliptic_lat_deg"],
+                                "sep_arcsec": comp["sep_arcsec"],
+                                "pa_rad": comp["pa_rad"],
+                                "g_mag_star": comp["g_mag_star"],
+                                "g_mag_neighbor": comp["g_mag_neighbor"],
+                                "f0_ref_e_s": comp["f0_ref_e_s"],
+                                "n_extra_neighbors": len(comp["extra_neighbors"]),
+                                "window_class": c_rec.window_class,
+                                "sampling_weight": float(phys["sampling_weight"]),
+                                "is_oversampled_critical_cell": bool(phys["is_oversampled_critical_cell"]),
+                                "is_cross_shard_pair": bool(phys["is_cross_shard_pair"]),
+                                "n_total": c_rec.n_total,
+                                "n_valid_photometry": c_rec.n_valid_photometry,
+                                "n_clean": c_rec.n_clean,
+                                "in_target_sep_band": rec.in_target_sep_band,
+                                "p_phase_ge_2": c_rec.p_phase_ge_2,
+                                "rate_pass_1sec": c_rec.pass_rate_1sec,
+                                "rate_pass_multisec": c_rec.pass_rate_multisec,
+                                "rate_pair_pass_any_1sec": rec.pair_pass_any_1sec,
+                                "rate_pair_pass_any_multisec": rec.pair_pass_any_multisec,
+                                "rate_pair_pass_both_1sec": rec.pair_pass_both_1sec,
+                                "rate_pair_pass_both_multisec": rec.pair_pass_both_multisec,
+                                "e_n_in_1sec_median": c_rec.e_n_in_1sec_median,
+                                "pi_det_1sec_median": c_rec.pi_det_1sec_median,
+                                "e_n_in_multisec_median": c_rec.e_n_in_multisec_median,
+                                "pi_det_multisec_median": c_rec.pi_det_multisec_median,
+                                "fail_frac_n_clean_1sec": float(f1.get("n_clean_lt_10", 0.0)),
+                                "fail_frac_b3_1sec": float(f1.get("regime_b3", 0.0)),
+                                "fail_frac_enin_1sec": float(f1.get("e_n_in_lt_2", 0.0)),
+                                "fail_frac_pidet_1sec": float(f1.get("pi_det_lt_0p5", 0.0)),
+                                "fail_frac_n_clean_multisec": float(fm.get("n_clean_lt_10", 0.0)),
+                                "fail_frac_b3_multisec": float(fm.get("regime_b3", 0.0)),
+                                "fail_frac_enin_multisec": float(fm.get("e_n_in_lt_2", 0.0)),
+                                "fail_frac_pidet_multisec": float(fm.get("pi_det_lt_0p5", 0.0)),
+                                "is_synthetic": bool(is_synthetic),
+                            }
+                        )
 
-        # 7. Resumenes post-estratificados, desgloses y matriz de sensibilidad
-        def _summarize_indices(
-            indices: Sequence[int],
-            *,
-            use_poststrat: bool = False,
-            boot_seed_offset: int = 0,
-        ) -> dict[str, Any]:
-            sub_recs = [canonical_records[i] for i in indices]
-            sub_w = sampling_weights[list(indices)] if indices else np.empty(0, dtype=np.float64)
-            sub_strata = [pair_strata[i] for i in indices] if use_poststrat else None
-            sub_pop = poststratification_weights if use_poststrat else None
-            return summarize_s0_multiphase_subset(
-                sub_recs,
-                weights=sub_w,
-                strata=sub_strata,
-                stratum_population_weights=sub_pop,
-                n_boot=int(n_boot),
-                seed=int(seed) + boot_seed_offset,
-                constants=constants,
-            )
+                if pairs_parquet_path is not None:
+                    pa, _, pq = _require_pyarrow()
+                    pairs_parquet_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_table = pa.Table.from_pylist(parquet_rows)
+                    tmp_pq = pairs_parquet_path.with_name(
+                        f".{pairs_parquet_path.name}.{os.getpid()}.tmp"
+                    )
+                    try:
+                        pq.write_table(out_table, tmp_pq, compression="zstd")
+                        os.replace(tmp_pq, pairs_parquet_path)
+                    except BaseException:
+                        if tmp_pq.exists():
+                            tmp_pq.unlink()
+                        raise
 
-        all_idx = list(range(len(canonical_records)))
-        global_poststrat = _summarize_indices(all_idx, use_poststrat=True, boot_seed_offset=1000)
+                # 7. Resumenes post-estratificados, desgloses y matriz de sensibilidad
+                def _summarize_indices(
+                    indices: Sequence[int],
+                    *,
+                    use_poststrat: bool = False,
+                    boot_seed_offset: int = 0,
+                ) -> dict[str, Any]:
+                    sub_recs = [canonical_records[i] for i in indices]
+                    sub_w = (
+                        sampling_weights[list(indices)]
+                        if indices
+                        else np.empty(0, dtype=np.float64)
+                    )
+                    sub_strata = [pair_strata[i] for i in indices] if use_poststrat else None
+                    sub_pop = poststratification_weights if use_poststrat else None
+                    return summarize_s0_multiphase_subset(
+                        sub_recs,
+                        weights=sub_w,
+                        strata=sub_strata,
+                        stratum_population_weights=sub_pop,
+                        n_boot=int(n_boot),
+                        seed=int(seed) + boot_seed_offset,
+                        constants=constants,
+                    )
 
-        idx_08_12 = [i for i, r in enumerate(canonical_records) if 0.80 <= r.sep_arcsec < 1.20]
-        idx_12_18 = [i for i, r in enumerate(canonical_records) if 1.20 <= r.sep_arcsec < 1.80]
-        idx_18_25 = [i for i, r in enumerate(canonical_records) if 1.80 <= r.sep_arcsec <= 2.50]
-
-        sum_08_12 = _summarize_indices(idx_08_12, boot_seed_offset=1100)
-        scope_decision = evaluate_s0_scope_decision(
-            global_poststrat,
-            bin_08_12_summary=sum_08_12,
-            constants=constants,
-        )
-
-        by_separation_bin = {
-            "[0.80, 1.20)": sum_08_12,
-            "[1.20, 1.80)": _summarize_indices(idx_12_18, boot_seed_offset=1200),
-            "[1.80, 2.50]": _summarize_indices(idx_18_25, boot_seed_offset=1300),
-        }
-
-        by_galactic_lat = {
-            s_name: _summarize_indices(
-                [i for i, s in enumerate(pair_strata) if s == s_name],
-                boot_seed_offset=1400 + 10 * s_i,
-            )
-            for s_i, s_name in enumerate(("abs_b_lt_10", "abs_b_10_to_20", "abs_b_ge_20"))
-        }
-
-        idx_crit_cell = [
-            i
-            for i, p in enumerate(physical_pairs)
-            if _is_critical_cell_pair(
-                p["brighter"]["sep_arcsec"], p["brighter"]["galactic_b_deg"]
-            )
-        ]
-        critical_cell_summary = _summarize_indices(idx_crit_cell, boot_seed_offset=1500)
-
-        sectors_present = sorted({int(p["brighter"]["sector_tess_ref"]) for p in physical_pairs})
-        by_sector = {
-            str(sec): _summarize_indices(
-                [i for i, p in enumerate(physical_pairs) if int(p["brighter"]["sector_tess_ref"]) == sec],
-                boot_seed_offset=1600 + sec,
-            )
-            for sec in sectors_present
-        }
-
-        cadences_present = sorted({str(p["brighter"]["cad_label"]) for p in prepared_pairs})
-        by_cadence = {
-            cad: _summarize_indices(
-                [i for i, p in enumerate(prepared_pairs) if str(p["brighter"]["cad_label"]) == cad],
-                boot_seed_offset=1700 + c_i,
-            )
-            for c_i, cad in enumerate(cadences_present)
-        }
-
-        ecl_bins = [_ecliptic_lat_bin(p["brighter"]["ecliptic_lat_deg"]) for p in physical_pairs]
-        by_ecliptic_lat_bin = {
-            b_name: _summarize_indices(
-                [i for i, eb in enumerate(ecl_bins) if eb == b_name],
-                boot_seed_offset=1800 + 10 * e_i,
-            )
-            for e_i, b_name in enumerate(("abs_beta_lt_30", "abs_beta_30_to_60", "abs_beta_ge_60"))
-        }
-
-        wclass_pairs = [
-            f"{r.brighter.window_class}__{r.fainter.window_class}" for r in canonical_records
-        ]
-        by_window_class_pair = {
-            wc: _summarize_indices(
-                [i for i, w in enumerate(wclass_pairs) if w == wc],
-                boot_seed_offset=1900 + 10 * w_i,
-            )
-            for w_i, wc in enumerate(sorted(set(wclass_pairs)))
-        }
-
-        # Matriz de sensibilidad
-        sensitivity_matrix: dict[str, Any] = {}
-        if run_sensitivity_matrix:
-            active_specs = (
-                list(sensitivity_specs)
-                if sensitivity_specs is not None
-                else build_default_s0_sensitivity_specs(noise_params)
-            )
-            for s_idx, sp in enumerate(active_specs):
-                sp_name = str(sp["name"])
-                sp_noise = Level1NoiseParams(
-                    p_out=float(sp.get("p_out", noise_params.p_out)),
-                    sigma_out=float(sp.get("sigma_out", noise_params.sigma_out)),
-                    sigma_jit_inst=float(sp.get("sigma_jit_inst", noise_params.sigma_jit_inst)),
-                    sigma_act=float(sp.get("sigma_act", noise_params.sigma_act)),
-                    is_provisional=bool(noise_params.is_provisional),
+                all_idx = list(range(len(canonical_records)))
+                global_poststrat = _summarize_indices(
+                    all_idx, use_poststrat=True, boot_seed_offset=1000
                 )
-                sp_recs = _evaluate_all_pairs_for_spec(
-                    spec_noise=sp_noise,
-                    spec_period_d=float(sp.get("period_d", CANONICAL_S0_PERIOD_D)),
-                    spec_delta_g=float(sp.get("delta_g", constants.s0_ref_depth)),
-                    spec_rho=float(sp.get("rho", CANONICAL_S0_RHO)),
-                    spec_sigma_p_1sec_d=float(sp.get("sigma_p_1sec_d", CANONICAL_S0_SIGMA_P_1SEC_D)),
-                    seed_offset=100_000 * (s_idx + 1),
-                )
-                sp_global = summarize_s0_multiphase_subset(
-                    sp_recs,
-                    weights=sampling_weights,
-                    strata=pair_strata,
-                    stratum_population_weights=poststratification_weights,
-                    n_boot=int(n_boot),
-                    seed=int(seed) + 50_000 + 100 * s_idx,
+
+                idx_08_12 = [
+                    i for i, r in enumerate(canonical_records) if 0.80 <= r.sep_arcsec < 1.20
+                ]
+                idx_12_18 = [
+                    i for i, r in enumerate(canonical_records) if 1.20 <= r.sep_arcsec < 1.80
+                ]
+                idx_18_25 = [
+                    i for i, r in enumerate(canonical_records) if 1.80 <= r.sep_arcsec <= 2.50
+                ]
+
+                sum_08_12 = _summarize_indices(idx_08_12, boot_seed_offset=1100)
+                scope_decision = evaluate_s0_scope_decision(
+                    global_poststrat,
+                    bin_08_12_summary=sum_08_12,
                     constants=constants,
                 )
-                sp_bin08 = summarize_s0_multiphase_subset(
-                    [sp_recs[i] for i in idx_08_12],
-                    weights=sampling_weights[idx_08_12] if idx_08_12 else np.empty(0, dtype=np.float64),
-                    n_boot=int(n_boot),
-                    seed=int(seed) + 60_000 + 100 * s_idx,
-                    constants=constants,
-                )
-                sp_decision = evaluate_s0_scope_decision(
-                    sp_global,
-                    bin_08_12_summary=sp_bin08,
-                    constants=constants,
-                )
-                sensitivity_matrix[sp_name] = {
-                    "spec": dict(sp),
-                    "global_poststratified": sp_global,
-                    "scope_decision": sp_decision,
+
+                by_separation_bin = {
+                    "[0.80, 1.20)": sum_08_12,
+                    "[1.20, 1.80)": _summarize_indices(idx_12_18, boot_seed_offset=1200),
+                    "[1.80, 2.50]": _summarize_indices(idx_18_25, boot_seed_offset=1300),
                 }
 
-        manifest_sha_s0 = manifest.compute_sha256()
+                by_galactic_lat = {
+                    s_name: _summarize_indices(
+                        [i for i, s in enumerate(pair_strata) if s == s_name],
+                        boot_seed_offset=1400 + 10 * s_i,
+                    )
+                    for s_i, s_name in enumerate(
+                        ("abs_b_lt_10", "abs_b_10_to_20", "abs_b_ge_20")
+                    )
+                }
+
+                idx_crit_cell = [
+                    i
+                    for i, p in enumerate(physical_pairs)
+                    if _is_critical_cell_pair(
+                        p["brighter"]["sep_arcsec"], p["brighter"]["galactic_b_deg"]
+                    )
+                ]
+                critical_cell_summary = _summarize_indices(idx_crit_cell, boot_seed_offset=1500)
+
+                sectors_present = sorted(
+                    {int(p["brighter"]["sector_tess_ref"]) for p in physical_pairs}
+                )
+                by_sector = {
+                    str(sec): _summarize_indices(
+                        [
+                            i
+                            for i, p in enumerate(physical_pairs)
+                            if int(p["brighter"]["sector_tess_ref"]) == sec
+                        ],
+                        boot_seed_offset=1600 + sec,
+                    )
+                    for sec in sectors_present
+                }
+
+                cadences_present = sorted(
+                    {str(p["brighter"]["cad_label"]) for p in prepared_pairs}
+                )
+                by_cadence = {
+                    cad: _summarize_indices(
+                        [
+                            i
+                            for i, p in enumerate(prepared_pairs)
+                            if str(p["brighter"]["cad_label"]) == cad
+                        ],
+                        boot_seed_offset=1700 + c_i,
+                    )
+                    for c_i, cad in enumerate(cadences_present)
+                }
+
+                ecl_bins = [
+                    _ecliptic_lat_bin(p["brighter"]["ecliptic_lat_deg"])
+                    for p in physical_pairs
+                ]
+                by_ecliptic_lat_bin = {
+                    b_name: _summarize_indices(
+                        [i for i, eb in enumerate(ecl_bins) if eb == b_name],
+                        boot_seed_offset=1800 + 10 * e_i,
+                    )
+                    for e_i, b_name in enumerate(
+                        ("abs_beta_lt_30", "abs_beta_30_to_60", "abs_beta_ge_60")
+                    )
+                }
+
+                wclass_pairs = [
+                    f"{r.brighter.window_class}__{r.fainter.window_class}"
+                    for r in canonical_records
+                ]
+                by_window_class_pair = {
+                    wc: _summarize_indices(
+                        [i for i, w in enumerate(wclass_pairs) if w == wc],
+                        boot_seed_offset=1900 + 10 * w_i,
+                    )
+                    for w_i, wc in enumerate(sorted(set(wclass_pairs)))
+                }
+
+                if ckpt_b_path is not None:
+                    _atomic_write_json(
+                        ckpt_b_path,
+                        {
+                            "checkpoint_schema": "s0_canonical_v1",
+                            "run_fingerprint": run_fingerprint,
+                            "global_poststrat": global_poststrat,
+                            "scope_decision": scope_decision,
+                            "by_separation_bin": by_separation_bin,
+                            "by_galactic_lat": by_galactic_lat,
+                            "critical_cell_summary": critical_cell_summary,
+                            "by_sector": by_sector,
+                            "by_cadence": by_cadence,
+                            "by_ecliptic_lat_bin": by_ecliptic_lat_bin,
+                            "by_window_class_pair": by_window_class_pair,
+                            "idx_08_12": [int(i) for i in idx_08_12],
+                        },
+                    )
+                dt_canon = time.perf_counter() - t0_canon
+                _log_progress(
+                    verbose,
+                    "S0-canon",
+                    f"Spec canonica completada en {dt_canon:.1f}s "
+                    f"(pair_pass_any_1sec={scope_decision['global_pair_pass_any_1sec_point']:.4f}) "
+                    f"| elapsed={time.perf_counter() - t0_run:.1f}s",
+                )
+
+            # Matriz de sensibilidad
+            sensitivity_matrix: dict[str, Any] = {}
+            if run_sensitivity_matrix:
+                active_specs = (
+                    list(sensitivity_specs)
+                    if sensitivity_specs is not None
+                    else build_default_s0_sensitivity_specs(noise_params)
+                )
+                n_specs_tot = len(active_specs)
+
+                def _sens_ckpt_file(sp_name: str) -> Path | None:
+                    if ckpt_run_dir is None:
+                        return None
+                    safe_sp = re.sub(r"[^A-Za-z0-9._-]", "_", sp_name)
+                    return ckpt_run_dir / f"sens_{safe_sp}.json"
+
+                cached_sens: dict[int, dict[str, Any]] = {}
+                if ckpt_run_dir is not None:
+                    for s_i_pre, sp_pre in enumerate(active_specs):
+                        c_file_pre = _sens_ckpt_file(str(sp_pre["name"]))
+                        if c_file_pre is not None and c_file_pre.exists():
+                            raw_c = json.loads(c_file_pre.read_text(encoding="utf-8"))
+                            if (
+                                raw_c.get("run_fingerprint") == run_fingerprint
+                                and raw_c.get("s_idx") == int(s_i_pre)
+                                and isinstance(raw_c.get("entry"), Mapping)
+                                and raw_c["entry"].get("spec") == dict(sp_pre)
+                            ):
+                                _assert_no_forbidden_flux_keys_in_ckpt(raw_c)
+                                cached_sens[s_i_pre] = dict(raw_c["entry"])
+
+                n_sens_executed = 0
+                sens_exec_seconds = 0.0
+
+                for s_idx, sp in enumerate(active_specs):
+                    sp_name = str(sp["name"])
+                    phase_tag = f"S0-sens {s_idx + 1}/{n_specs_tot}"
+
+                    if s_idx in cached_sens:
+                        sensitivity_matrix[sp_name] = cached_sens[s_idx]
+                        rem_cached = sum(
+                            1
+                            for j in range(s_idx + 1, n_specs_tot)
+                            if j not in cached_sens
+                        )
+                        eta_cached = (
+                            "0.0s"
+                            if rem_cached == 0
+                            else (
+                                f"{(sens_exec_seconds / n_sens_executed) * rem_cached:.1f}s"
+                                if n_sens_executed > 0
+                                else "n/a"
+                            )
+                        )
+                        _log_progress(
+                            verbose,
+                            phase_tag,
+                            f"{sp_name} (checkpoint) | elapsed={time.perf_counter() - t0_run:.1f}s "
+                            f"| ETA={eta_cached}",
+                        )
+                        continue
+
+                    rem_before = sum(
+                        1 for j in range(s_idx, n_specs_tot) if j not in cached_sens
+                    )
+                    eta_start = (
+                        f"{(sens_exec_seconds / n_sens_executed) * rem_before:.1f}s"
+                        if n_sens_executed > 0
+                        else "n/a"
+                    )
+                    t0_sp = time.perf_counter()
+                    _log_progress(
+                        verbose,
+                        phase_tag,
+                        f"{sp_name} start | elapsed={t0_sp - t0_run:.1f}s | ETA={eta_start}",
+                    )
+
+                    sp_noise = Level1NoiseParams(
+                        p_out=float(sp.get("p_out", noise_params.p_out)),
+                        sigma_out=float(sp.get("sigma_out", noise_params.sigma_out)),
+                        sigma_jit_inst=float(
+                            sp.get("sigma_jit_inst", noise_params.sigma_jit_inst)
+                        ),
+                        sigma_act=float(sp.get("sigma_act", noise_params.sigma_act)),
+                        is_provisional=bool(noise_params.is_provisional),
+                    )
+                    sp_recs = _evaluate_all_pairs_for_spec(
+                        spec_noise=sp_noise,
+                        spec_period_d=float(sp.get("period_d", CANONICAL_S0_PERIOD_D)),
+                        spec_delta_g=float(sp.get("delta_g", constants.s0_ref_depth)),
+                        spec_rho=float(sp.get("rho", CANONICAL_S0_RHO)),
+                        spec_sigma_p_1sec_d=float(
+                            sp.get("sigma_p_1sec_d", CANONICAL_S0_SIGMA_P_1SEC_D)
+                        ),
+                        seed_offset=100_000 * (s_idx + 1),
+                    )
+                    sp_global = summarize_s0_multiphase_subset(
+                        sp_recs,
+                        weights=sampling_weights,
+                        strata=pair_strata,
+                        stratum_population_weights=poststratification_weights,
+                        n_boot=int(n_boot),
+                        seed=int(seed) + 50_000 + 100 * s_idx,
+                        constants=constants,
+                    )
+                    sp_bin08 = summarize_s0_multiphase_subset(
+                        [sp_recs[i] for i in idx_08_12],
+                        weights=(
+                            sampling_weights[idx_08_12]
+                            if idx_08_12
+                            else np.empty(0, dtype=np.float64)
+                        ),
+                        n_boot=int(n_boot),
+                        seed=int(seed) + 60_000 + 100 * s_idx,
+                        constants=constants,
+                    )
+                    sp_decision = evaluate_s0_scope_decision(
+                        sp_global,
+                        bin_08_12_summary=sp_bin08,
+                        constants=constants,
+                    )
+                    sp_entry = {
+                        "spec": dict(sp),
+                        "global_poststratified": sp_global,
+                        "scope_decision": sp_decision,
+                    }
+                    sensitivity_matrix[sp_name] = sp_entry
+
+                    c_file = _sens_ckpt_file(sp_name)
+                    if c_file is not None:
+                        _atomic_write_json(
+                            c_file,
+                            {
+                                "checkpoint_schema": "s0_sens_v1",
+                                "run_fingerprint": run_fingerprint,
+                                "s_idx": int(s_idx),
+                                "spec_name": sp_name,
+                                "entry": sp_entry,
+                            },
+                        )
+
+                    dt_sp = time.perf_counter() - t0_sp
+                    n_sens_executed += 1
+                    sens_exec_seconds += dt_sp
+                    rem_after = sum(
+                        1
+                        for j in range(s_idx + 1, n_specs_tot)
+                        if j not in cached_sens
+                    )
+                    eta_end = f"{(sens_exec_seconds / n_sens_executed) * rem_after:.1f}s"
+                    _log_progress(
+                        verbose,
+                        phase_tag,
+                        f"{sp_name} done ({dt_sp:.1f}s) "
+                        f"| elapsed={time.perf_counter() - t0_run:.1f}s | ETA={eta_end}",
+                    )
+        finally:
+            try:
+                if worker_pool is not None:
+                    worker_pool.shutdown(wait=True)
+            finally:
+                if prev_blas_env is not None:
+                    for env_k, prev_v in prev_blas_env.items():
+                        if prev_v is None:
+                            os.environ.pop(env_k, None)
+                        else:
+                            os.environ[env_k] = prev_v
+
         provenance_s0 = _collect_runtime_provenance()
         summary_payload: dict[str, Any] = {
             "manifest_version": manifest.version,
@@ -4857,7 +5830,7 @@ def run_sdev_pretest_s0(
                 "is_provisional": bool(noise_params.is_provisional),
             },
             "b1_frozen_rule": frozen_rule.to_dict(),
-            "b1_frozen_rule_sha256": frozen_rule.compute_sha256(),
+            "b1_frozen_rule_sha256": frozen_rule_sha_s0,
             "b1_rule_status": frozen_rule.rule_status,
             "canonical_ephemeris_spec": {
                 "period_d": CANONICAL_S0_PERIOD_D,
@@ -4888,16 +5861,11 @@ def run_sdev_pretest_s0(
             "selection_attrition": selection_attrition,
             "prefix_10_11_traceability": prefix_10_11_trace,
             "poststratification_weights": poststratification_weights,
-            "ipw_metadata": {
-                "ipw_fallback_used": ipw_fallback_used,
-                "n_base_critical_cell": n_base_crit,
-                "n_oversampled_critical_cell": n_over_crit,
-                "critical_cell_sampling_weight": float(crit_ipw),
-            },
+            "ipw_metadata": ipw_metadata,
             "sensitivity_matrix": sensitivity_matrix,
             "io_stats": {
-                "bytes_downloaded": int(active_client.total_bytes_downloaded),
-                "range_requests": int(active_client.total_range_requests),
+                "bytes_downloaded": int(io_stats_selection["bytes_downloaded"]),
+                "range_requests": int(io_stats_selection["range_requests"]),
             },
         }
 
@@ -4908,7 +5876,8 @@ def run_sdev_pretest_s0(
             verbose,
             "S_dev-done",
             f"Resumen S0 escrito en {summary_json_path} "
-            f"(pares={len(physical_pairs)}, pair_pass_any_1sec={scope_decision['global_pair_pass_any_1sec_point']:.4f}).",
+            f"(pares={len(physical_pairs)}, pair_pass_any_1sec={scope_decision['global_pair_pass_any_1sec_point']:.4f}) "
+            f"| elapsed={time.perf_counter() - t0_run:.1f}s.",
         )
         return json.loads(summary_text)
     finally:
